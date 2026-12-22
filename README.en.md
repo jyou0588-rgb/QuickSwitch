@@ -1,10 +1,16 @@
 # QuickSwitch
 
-A native Mac menu bar utility for hiding desktop icons and widgets, toggling Dock auto-hide, and controlling sleep. The interface is in Simplified Chinese.
+A free, open-source Mac menu bar utility for hiding desktop icons and widgets, toggling Dock auto-hide, and controlling sleep. The interface is in Simplified Chinese.
 
 [简体中文](README.md) · [MIT license](LICENSE)
 
 <img src="docs/panel.png" width="330" alt="SwiftUI preview of the QuickSwitch menu with example switch states">
+
+## Why QuickSwitch?
+
+I started QuickSwitch because I wanted a completely free alternative to One Switch with a clean interface and fast responses. My long-term goal is to surpass One Switch across the board. Even as more features arrive, I want you to find the right switch at a glance and see the result as soon as you click.
+
+**What should the next switch do?** Choose **Issues → New issue → 功能建议 (Feature request)** and tell me what you wish you could do in one click. A single sentence in English or Chinese is enough.
 
 ## Build v0.4
 
