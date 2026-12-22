@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+APP="$ROOT/QuickSwitch.app"
+RESOURCES="$APP/Contents/Resources"
+ICONSET="$ROOT/work/QuickSwitch.iconset"
+mkdir -p "$APP/Contents/MacOS" "$RESOURCES" "$ICONSET"
+ICON_SOURCE="$ROOT/work/QuickSwitch-1024.png"
+swift "$ROOT/Assets/generate_app_icon.swift" "$ICON_SOURCE"
+for points in 16 32 128 256 512; do
+  pixels=$((points * 2))
+  sips -z "$pixels" "$pixels" "$ICON_SOURCE" --out "$ICONSET/icon_${points}x${points}@2x.png" >/dev/null
+  sips -z "$points" "$points" "$ICON_SOURCE" --out "$ICONSET/icon_${points}x${points}.png" >/dev/null
+done
+iconutil --convert icns "$ICONSET" --output "$RESOURCES/QuickSwitch.icns"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>CFBundleExecutable</key><string>QuickSwitch</string>
+<key>CFBundleIdentifier</key><string>com.quickswitch.menubar</string>
+<key>CFBundleName</key><string>QuickSwitch</string>
+<key>CFBundleIconFile</key><string>QuickSwitch.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>QuickSwitch 使用系统事件即时切换 Dock 自动隐藏设置，不重启 Dock。</string>
+</dict></plist>
+PLIST
+
+SDK="$(xcrun --show-sdk-path --sdk macosx)"
+swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -sdk "$SDK" \
+  "$ROOT"/Sources/QuickSwitch/*.swift \
+  -framework SwiftUI -framework AppKit -framework ServiceManagement \
+  -o "$APP/Contents/MacOS/QuickSwitch"
+codesign --force --deep --sign - "$APP"
+echo "Built $APP"

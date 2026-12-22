@@ -1,0 +1,36 @@
+# QuickSwitch
+
+A native Mac menu bar utility for hiding desktop icons and widgets, toggling Dock auto-hide, and controlling sleep. The interface is in Simplified Chinese.
+
+[简体中文](README.md) · [MIT license](LICENSE)
+
+<img src="docs/panel.png" width="330" alt="SwiftUI preview of the QuickSwitch menu with example switch states">
+
+## Build v0.4
+
+The build targets Apple Silicon and macOS 14 or later. Use Xcode or Command Line Tools with the macOS 26 SDK or newer. The build was checked on macOS 27.2 with Swift 6.4 and the macOS 27 SDK.
+
+Download and extract the source, then run these commands from the repository root.
+
+```sh
+bash build.sh
+open QuickSwitch.app
+```
+
+The app is locally ad hoc signed and has not been notarized. Click the two switches in the menu bar. For launch at login, quit and move the app to Applications first.
+
+## What changes
+
+Desktop switches update WindowManager preferences without moving files or deleting widgets. Dock control uses System Events and may request Automation access. Some settings depend on undocumented macOS behavior.
+
+**Optional sleep control** disables both lid and idle sleep on battery and AC power. Quitting the app leaves this setting in place. Turn it off before putting a laptop in a bag.
+
+The first toggle requests administrator approval to install a sudoers rule. Any process under the same user account can then run `/usr/bin/pmset disablesleep 0` and `/usr/bin/pmset disablesleep 1` as root without a password. QuickSwitch does not store your password.
+
+Before uninstalling, restore the desktop and Dock settings you want, disable launch at login, turn sleep prevention off, then click **撤销免密授权** to revoke the rule if present. Quit and delete the app.
+
+If the app is unavailable, restore sleep with `sudo /usr/bin/pmset disablesleep 0` and check that `pmset -g` shows `SleepDisabled 0`. To revoke access separately, use the original account and inspect `/private/etc/sudoers.d/quickswitch-sleep-$(id -u)` before removing only that QuickSwitch rule.
+
+## Feedback
+
+Open an issue in English or Chinese. Tell us which switch you tried, what you expected and what happened. For Dock delays, distinguish the first click from repeated clicks and edge reveal. Include the macOS version and chip family. Please redact personal information and follow [the security policy](SECURITY.md) for sensitive reports.
