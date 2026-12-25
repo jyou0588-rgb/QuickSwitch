@@ -4,9 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP="$ROOT/QuickSwitch.app"
 RESOURCES="$APP/Contents/Resources"
-ICONSET="$ROOT/work/QuickSwitch.iconset"
+WORK="$ROOT/work"
+ICONSET="$WORK/QuickSwitch.iconset"
+ARCH="${ARCH:-$(uname -m)}"
+
+cleanup() {
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+rm -rf "$APP" "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$RESOURCES" "$ICONSET"
-ICON_SOURCE="$ROOT/work/QuickSwitch-1024.png"
+
+ICON_SOURCE="$WORK/QuickSwitch-1024.png"
 swift "$ROOT/Assets/generate_app_icon.swift" "$ICON_SOURCE"
 for points in 16 32 128 256 512; do
   pixels=$((points * 2))
@@ -14,6 +24,7 @@ for points in 16 32 128 256 512; do
   sips -z "$points" "$points" "$ICON_SOURCE" --out "$ICONSET/icon_${points}x${points}.png" >/dev/null
 done
 iconutil --convert icns "$ICONSET" --output "$RESOURCES/QuickSwitch.icns"
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -24,19 +35,19 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>QuickSwitch</string>
 <key>CFBundleIconFile</key><string>QuickSwitch.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSAppleEventsUsageDescription</key><string>QuickSwitch 使用系统事件即时切换 Dock 自动隐藏设置，不重启 Dock。</string>
+<key>NSAppleEventsUsageDescription</key><string>QuickSwitch 仅在回退模式下使用系统事件切换 Dock 自动隐藏设置，不重启 Dock。</string>
 </dict></plist>
 PLIST
 
 SDK="$(xcrun --show-sdk-path --sdk macosx)"
-swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -sdk "$SDK" \
+swiftc -swift-version 5 -O -target "${ARCH}-apple-macosx14.0" -sdk "$SDK" \
   "$ROOT"/Sources/QuickSwitch/*.swift \
-  -framework SwiftUI -framework AppKit -framework ServiceManagement \
+  -framework SwiftUI -framework AppKit -framework ServiceManagement -framework IOKit \
   -o "$APP/Contents/MacOS/QuickSwitch"
 codesign --force --deep --sign - "$APP"
-echo "Built $APP"
+echo "Built $APP (${ARCH})"
