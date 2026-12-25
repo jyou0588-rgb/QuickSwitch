@@ -12,9 +12,16 @@ I started QuickSwitch because I wanted a completely free alternative to One Swit
 
 **What should the next switch do?** Choose **Issues → New issue → 功能建议 (Feature request)** and tell me what you wish you could do in one click. A single sentence in English or Chinese is enough.
 
-## Build v0.4
+## Two ways to stay awake
 
-The build targets Apple Silicon and macOS 14 or later. Use Xcode or Command Line Tools with the macOS 26 SDK or newer. The build was checked on macOS 27.2 with Swift 6.4 and the macOS 27 SDK.
+- **保持亮屏唤醒** keeps the display awake during idle time without administrator approval. Choose 30 minutes, 1 hour, 2 hours or no time limit. A badge appears in the menu bar. Turning it off, quitting or reaching the time limit releases the display assertion.
+- **合盖不休眠** disables system sleep and shows a coffee cup in the menu bar. It stays active after quitting. The display timer cannot turn it off. Read the permission details below.
+
+## Install or build v0.4.1
+
+Deployment target: macOS 14 or later. Apple Silicon was tested for launch. The Intel build was cross-compiled but has not been run on Intel hardware. If available under Releases, extract `QuickSwitch-v0.4.1-macOS-Universal.zip` and move the app to Applications. Quit any earlier copy before updating. macOS may block downloaded builds because they are not notarized.
+
+For local builds, install Xcode or Command Line Tools. The script targets the host architecture and deletes any existing `work/` folder and `QuickSwitch.app` in the project root. Use a clean source directory.
 
 Download and extract the source, then run these commands from the repository root.
 
@@ -27,7 +34,7 @@ The app is locally ad hoc signed and has not been notarized. Click the two switc
 
 ## What changes
 
-Desktop switches update WindowManager preferences without moving files or deleting widgets. Dock control uses System Events and may request Automation access. Some settings depend on undocumented macOS behavior.
+Desktop switches update WindowManager preferences without moving files or deleting widgets. Stage Manager uses separate preference keys. Dock control tries CoreDock first and falls back to System Events only if the setter is unavailable. The fallback may request Automation access. Some settings depend on undocumented macOS behavior.
 
 **Optional sleep control** disables both lid and idle sleep on battery and AC power. Quitting the app leaves this setting in place. Turn it off before putting a laptop in a bag.
 
