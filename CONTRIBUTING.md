@@ -18,17 +18,20 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [QuickSwitchApp.swift](Sources/QuickSwitch/QuickSwitchApp.swift) | 菜单栏图标和 SwiftUI 面板 |
-| [QuickSwitchModel.swift](Sources/QuickSwitch/QuickSwitchModel.swift) | 刷新状态、切换失败回退、登录启动 |
+| [QuickSwitchApp.swift](Sources/QuickSwitch/QuickSwitchApp.swift) | 菜单栏图标、液态玻璃面板、水滴开关与设置页 |
+| [QuickSwitchModel.swift](Sources/QuickSwitch/QuickSwitchModel.swift) | 异步刷新、状态管理、音量队列、登录启动与偏好持久化 |
+| [AudioControl.swift](Sources/QuickSwitch/AudioControl.swift) | CoreAudio 系统声音、输出设备切换、麦克风静音与 Process Tap 分应用音量 |
+| [SoundControlView.swift](Sources/QuickSwitch/SoundControlView.swift) | 声音控制卡片、内嵌输出设备列表与分应用音量行 |
 | [SystemFeatureController.swift](Sources/QuickSwitch/SystemFeatureController.swift) | 台前调度偏好、CoreDock 与 AppleScript 回退 |
 | [SleepControl.swift](Sources/QuickSwitch/SleepControl.swift) | IOKit 亮屏请求、合盖睡眠状态、授权和撤销 |
-| [build.sh](build.sh) | 生成图标、编译和本地签名 |
+| [build.sh](build.sh) | 生成图标、编译和本地严格验签 |
 
 ## 提交前验证
 
 请在独立副本内构建，脚本会清理根目录下的 `work/` 和 `QuickSwitch.app`。运行 `bash build.sh` 和 `codesign --verify --strict --deep QuickSwitch.app`。只测试与改动相关的功能，记录环境、实际结果和未测项。
 
 - 亮屏测试覆盖切换时长、提前取消和退出。单独确认亮屏计时不会改变合盖开关。
+- 声音控制测试覆盖主音量/提示音静音恢复、切换默认输出设备、麦克风硬件静音或增益归零回读，以及 macOS 14.2+ 下的分应用音量释放与权限拒权提示。
 - 分别开启和关闭台前调度。桌面图标和小组件分别开关一次，检查文件位置、组件布局和重新打开面板后的状态。
 - Dock 分别测试第一次和连续切换，区分点击延迟、收起动画和边缘唤出。确认没有重启 Dock。
 - 电源改动先模拟授权成功、取消和失败。仅在可控设备上做实机测试，记录初始状态，验证恢复与撤销，不要把仍在运行的电脑放进包里。

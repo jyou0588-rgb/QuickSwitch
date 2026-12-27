@@ -35,12 +35,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>QuickSwitch</string>
 <key>CFBundleIconFile</key><string>QuickSwitch.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.1</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSAppleEventsUsageDescription</key><string>QuickSwitch 仅在回退模式下使用系统事件切换 Dock 自动隐藏设置，不重启 Dock。</string>
+<key>NSAudioCaptureUsageDescription</key><string>QuickSwitch 仅在调节单个应用音量时使用系统音频分流，不录制或上传任何音频内容。</string>
 </dict></plist>
 PLIST
 
@@ -48,6 +49,8 @@ SDK="$(xcrun --show-sdk-path --sdk macosx)"
 swiftc -swift-version 5 -O -target "${ARCH}-apple-macosx14.0" -sdk "$SDK" \
   "$ROOT"/Sources/QuickSwitch/*.swift \
   -framework SwiftUI -framework AppKit -framework ServiceManagement -framework IOKit \
+  -framework CoreAudio -framework AudioToolbox \
   -o "$APP/Contents/MacOS/QuickSwitch"
 codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 echo "Built $APP (${ARCH})"
