@@ -5,11 +5,11 @@ guard CommandLine.arguments.count == 2 else {
     fatalError("Usage: generate_app_icon.swift <output.png>")
 }
 
-let canvasSize = 1024
+let size = 1024
 guard let rep = NSBitmapImageRep(
     bitmapDataPlanes: nil,
-    pixelsWide: canvasSize,
-    pixelsHigh: canvasSize,
+    pixelsWide: size,
+    pixelsHigh: size,
     bitsPerSample: 8,
     samplesPerPixel: 4,
     hasAlpha: true,
@@ -22,53 +22,73 @@ guard let rep = NSBitmapImageRep(
 }
 
 NSGraphicsContext.saveGraphicsState()
-guard let context = NSGraphicsContext(bitmapImageRep: rep) else {
+guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
     fatalError("Failed to create graphics context")
 }
-NSGraphicsContext.current = context
+NSGraphicsContext.current = ctx
 
-// macOS icon grid: 824x824 squircle centered inside 1024x1024 canvas (~10% outer margin).
+// Standard macOS icon geometry: 824x824 continuous rounded rect inside 1024x1024 transparent canvas
 let inset: CGFloat = 100
-let cardRect = NSRect(x: inset, y: inset, width: CGFloat(canvasSize) - inset * 2, height: CGFloat(canvasSize) - inset * 2)
-let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 185, yRadius: 185)
+let card = NSRect(x: inset, y: inset, width: CGFloat(size) - inset * 2, height: CGFloat(size) - inset * 2)
+let cardPath = NSBezierPath(roundedRect: card, xRadius: 186, yRadius: 186)
 
 let shadow = NSShadow()
-shadow.shadowColor = NSColor(calibratedWhite: 0, alpha: 0.28)
-shadow.shadowOffset = NSSize(width: 0, height: -16)
-shadow.shadowBlurRadius = 28
-
+shadow.shadowColor = NSColor(calibratedWhite: 0, alpha: 0.26)
+shadow.shadowOffset = NSSize(width: 0, height: -18)
+shadow.shadowBlurRadius = 30
 NSGraphicsContext.saveGraphicsState()
 shadow.set()
-NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 1).setFill()
+NSColor(calibratedRed: 0.89, green: 0.905, blue: 0.925, alpha: 1).setFill()
 cardPath.fill()
 NSGraphicsContext.restoreGraphicsState()
 
-// Subtle top highlight border
-NSColor(calibratedWhite: 1, alpha: 0.10).setStroke()
-cardPath.lineWidth = 4
-cardPath.stroke()
+NSGraphicsContext.saveGraphicsState()
+cardPath.addClip()
+NSGradient(
+    starting: NSColor(calibratedRed: 0.98, green: 0.985, blue: 0.992, alpha: 1),
+    ending: NSColor(calibratedRed: 0.89, green: 0.905, blue: 0.925, alpha: 1)
+)!.draw(in: card, angle: -90)
+let rim = NSBezierPath(roundedRect: card.insetBy(dx: 2, dy: 2), xRadius: 184, yRadius: 184)
+rim.lineWidth = 3.5
+NSColor(calibratedWhite: 1, alpha: 0.85).setStroke()
+rim.stroke()
+NSGraphicsContext.restoreGraphicsState()
 
-// Dual switch glyph scaled proportionally inside the 824x824 card
-NSColor.white.setStroke()
+let w: CGFloat = 472
+let h: CGFloat = 172
+let gap: CGFloat = 60
+let x = card.midX - w / 2
+let upperY = card.midY + gap / 2
+let lowerY = card.midY - gap / 2 - h
+let kSize: CGFloat = 132
+let kPad: CGFloat = (h - kSize) / 2
+
+let knobShadow = NSShadow()
+knobShadow.shadowColor = NSColor(calibratedWhite: 0, alpha: 0.22)
+knobShadow.shadowOffset = NSSize(width: 0, height: -6)
+knobShadow.shadowBlurRadius = 14
+
+// Upper ON switch
+let upper = NSBezierPath(roundedRect: NSRect(x: x, y: upperY, width: w, height: h), xRadius: h / 2, yRadius: h / 2)
+NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.16, alpha: 1).setFill()
+upper.fill()
+
+NSGraphicsContext.saveGraphicsState()
+knobShadow.set()
 NSColor.white.setFill()
-let trackWidth: CGFloat = 540
-let trackHeight: CGFloat = 136
-let trackX: CGFloat = (CGFloat(canvasSize) - trackWidth) / 2
-let stroke: CGFloat = 38
-let knobSize: CGFloat = 90
-let knobInset: CGFloat = (trackHeight - knobSize) / 2
+NSBezierPath(ovalIn: NSRect(x: x + w - kSize - kPad, y: upperY + kPad, width: kSize, height: kSize)).fill()
+NSGraphicsContext.restoreGraphicsState()
 
-let upperY: CGFloat = 556
-let upper = NSBezierPath(roundedRect: NSRect(x: trackX, y: upperY, width: trackWidth, height: trackHeight), xRadius: trackHeight / 2, yRadius: trackHeight / 2)
-upper.lineWidth = stroke
-upper.stroke()
-NSBezierPath(ovalIn: NSRect(x: trackX + trackWidth - knobSize - knobInset, y: upperY + knobInset, width: knobSize, height: knobSize)).fill()
+// Lower OFF switch
+let lower = NSBezierPath(roundedRect: NSRect(x: x, y: lowerY, width: w, height: h), xRadius: h / 2, yRadius: h / 2)
+NSColor(calibratedRed: 0.78, green: 0.80, blue: 0.835, alpha: 1).setFill()
+lower.fill()
 
-let lowerY: CGFloat = 332
-let lower = NSBezierPath(roundedRect: NSRect(x: trackX, y: lowerY, width: trackWidth, height: trackHeight), xRadius: trackHeight / 2, yRadius: trackHeight / 2)
-lower.lineWidth = stroke
-lower.stroke()
-NSBezierPath(ovalIn: NSRect(x: trackX + knobInset, y: lowerY + knobInset, width: knobSize, height: knobSize)).fill()
+NSGraphicsContext.saveGraphicsState()
+knobShadow.set()
+NSColor.white.setFill()
+NSBezierPath(ovalIn: NSRect(x: x + kPad, y: lowerY + kPad, width: kSize, height: kSize)).fill()
+NSGraphicsContext.restoreGraphicsState()
 
 NSGraphicsContext.restoreGraphicsState()
 
