@@ -23,6 +23,7 @@ protocol FeatureControlling: Sendable {
     func isEnabled(_ feature: QuickSwitchFeature) -> Bool
     func readSnapshot() -> [QuickSwitchFeature: Bool]
     func setEnabled(_ enabled: Bool, for feature: QuickSwitchFeature) -> FeatureApplyError?
+    func visualSettleDelay(for feature: QuickSwitchFeature) -> TimeInterval
 }
 
 extension FeatureControlling {
@@ -32,6 +33,10 @@ extension FeatureControlling {
             result[feature] = isEnabled(feature)
         }
         return result
+    }
+
+    func visualSettleDelay(for feature: QuickSwitchFeature) -> TimeInterval {
+        0
     }
 }
 
@@ -84,8 +89,13 @@ struct LivePreferencesBackend: PreferencesBackend {
 }
 
 protocol DockControlling: Sendable {
+    var visualSettleDelay: TimeInterval { get }
     func currentAutoHide() -> Bool?
     func apply(_ enabled: Bool) -> FeatureApplyError?
+}
+
+extension DockControlling {
+    var visualSettleDelay: TimeInterval { 0 }
 }
 
 struct SystemFeatureController: FeatureControlling, Sendable {
@@ -159,6 +169,10 @@ struct SystemFeatureController: FeatureControlling, Sendable {
         }
     }
 
+    func visualSettleDelay(for feature: QuickSwitchFeature) -> TimeInterval {
+        feature == .dock ? dock.visualSettleDelay : 0
+    }
+
     func setEnabled(_ enabled: Bool, for feature: QuickSwitchFeature) -> FeatureApplyError? {
         switch feature {
         case .desktopIcons:
@@ -219,6 +233,11 @@ final class DockControl: DockControlling, @unchecked Sendable {
     private let scriptRunner: (@Sendable (Bool) -> DockScriptResult)?
     private let pollAttempts: Int
     private let pollInterval: TimeInterval
+    private let settleDelay: TimeInterval
+
+    var visualSettleDelay: TimeInterval {
+        settleDelay
+    }
 
     private convenience init() {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -244,7 +263,11 @@ final class DockControl: DockControlling, @unchecked Sendable {
             fallbackRead: { prefs.readBool(domain: "com.apple.dock", key: "autohide", default: false) },
             scriptRunner: nil,
             pollAttempts: 12,
-            pollInterval: 0.04
+            pollInterval: 0.04,
+            // Defer live CoreDockSetAutoHideEnabled slightly until the 220ms droplet switch spring
+            // finishes, so macOS WindowServer's main-thread dockClientNotificationProc /
+            // SLSDisplayStatusQuery callback never freezes the switch mid-slide.
+            settleDelay: coreDockSet != nil ? 0.24 : 0
         )
     }
 
@@ -254,7 +277,8 @@ final class DockControl: DockControlling, @unchecked Sendable {
         fallbackRead: @escaping @Sendable () -> Bool,
         scriptRunner: (@Sendable (Bool) -> DockScriptResult)? = nil,
         pollAttempts: Int = 12,
-        pollInterval: TimeInterval = 0.04
+        pollInterval: TimeInterval = 0.04,
+        settleDelay: TimeInterval = 0
     ) {
         self.getDirect = getDirect
         self.setDirect = setDirect
@@ -262,6 +286,7 @@ final class DockControl: DockControlling, @unchecked Sendable {
         self.scriptRunner = scriptRunner
         self.pollAttempts = max(1, pollAttempts)
         self.pollInterval = max(0, pollInterval)
+        self.settleDelay = max(0, settleDelay)
     }
 
     func currentAutoHide() -> Bool? {

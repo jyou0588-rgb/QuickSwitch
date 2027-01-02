@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreAudio
 import Foundation
 import ServiceManagement
@@ -40,6 +41,7 @@ enum PanelItem: String, CaseIterable, Identifiable {
     case desktopIcons
     case desktopWidgets
     case dock
+    case darkMode
     case keepAwake
     case lidSleep
     case soundControl
@@ -51,6 +53,7 @@ enum PanelItem: String, CaseIterable, Identifiable {
         case .desktopIcons: return "隐藏桌面文件图标"
         case .desktopWidgets: return "隐藏桌面小组件"
         case .dock: return "Dock 自动隐藏"
+        case .darkMode: return "深色模式"
         case .keepAwake: return "保持亮屏唤醒"
         case .lidSleep: return "合盖不休眠"
         case .soundControl: return "声音与分应用音量"
@@ -59,7 +62,7 @@ enum PanelItem: String, CaseIterable, Identifiable {
 
     var group: String {
         switch self {
-        case .desktopIcons, .desktopWidgets, .dock: return "桌面与 Dock"
+        case .desktopIcons, .desktopWidgets, .dock, .darkMode: return "桌面与 Dock"
         case .keepAwake, .lidSleep: return "电源与休眠"
         case .soundControl: return "声音控制"
         }
@@ -84,22 +87,34 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
     }
 }
 
+enum PanelErrorTag: Equatable, Sendable {
+    case appearanceSchedulePaused
+    case appearancePolicyConflict
+    case appearanceCorrupted
+}
+
 struct PanelError: Equatable, Sendable {
     let message: String
     let isWarning: Bool
     let needsAutomationPermission: Bool
     let needsAudioCapturePermission: Bool
+    let needsAppearanceSettings: Bool
+    let tag: PanelErrorTag?
 
     init(
         _ message: String,
         isWarning: Bool = false,
         needsAutomationPermission: Bool = false,
-        needsAudioCapturePermission: Bool = false
+        needsAudioCapturePermission: Bool = false,
+        needsAppearanceSettings: Bool = false,
+        tag: PanelErrorTag? = nil
     ) {
         self.message = message
         self.isWarning = isWarning
         self.needsAutomationPermission = needsAutomationPermission
         self.needsAudioCapturePermission = needsAudioCapturePermission
+        self.needsAppearanceSettings = needsAppearanceSettings
+        self.tag = tag
     }
 }
 
@@ -129,6 +144,7 @@ struct LiveLoginItemControl: LoginItemControlling {
 final class QuickSwitchModel: ObservableObject {
     private static let hiddenItemsDefaultsKey = "QuickSwitch.hiddenPanelItems"
     private static let glassOpacityDefaultsKey = "QuickSwitch.glassTintOpacity"
+    private static let lidAutoDisplaySleepDefaultsKey = "QuickSwitch.lidAutoDisplaySleep"
     static let defaultGlassOpacity: Double = 0.55
 
     @Published var showingSettings = false
@@ -151,7 +167,7 @@ final class QuickSwitchModel: ObservableObject {
     }
 
     @Published private var states: [QuickSwitchFeature: Bool] = [:]
-    @Published private var inFlightFeatures: Set<QuickSwitchFeature> = []
+    private var inFlightFeatures: Set<QuickSwitchFeature> = []
 
     @Published private(set) var launchAtLogin: Bool = false
     @Published private(set) var launchAtLoginRequiresApproval: Bool = false
@@ -160,10 +176,40 @@ final class QuickSwitchModel: ObservableObject {
     @Published private(set) var sleepError: PanelError?
     @Published private(set) var loginItemError: PanelError?
     @Published private(set) var audioError: PanelError?
+    @Published private(set) var appearanceError: PanelError?
+
+    // MARK: - Dark Mode & Custom Schedule State
+
+    @Published private(set) var currentAppearance: SystemAppearance?
+    @Published private(set) var appearancePolicy: SystemAppearancePolicy = .unknown
+    @Published private(set) var pendingAppearanceTarget: SystemAppearance?
+    @Published private(set) var isSwitchingAppearance = false
+    @Published private(set) var showSwitchingAppearanceIndicator = false
+    @Published private(set) var isRequestingAppearancePermission = false
+    @Published private(set) var pendingAutomaticSwitchTarget: SystemAppearance?
+
+    @Published private(set) var appearanceSchedule: AppearanceScheduleConfig = .default
+    @Published private(set) var appearanceSchedulePauseReason: AppearanceSchedulePauseReason?
+    @Published private(set) var appearanceManualOverride: AppearanceManualOverride?
+    @Published private(set) var isEditingAppearanceScheduleDraft = false
+    @Published var isMainAppearanceScheduleExpanded = false
+    @Published var draftLightTimeMinutes: Int = AppearanceScheduleConfig.defaultLightMinutes
+    @Published var draftDarkTimeMinutes: Int = AppearanceScheduleConfig.defaultDarkMinutes
+    @Published private(set) var isSavingAppearanceSchedule = false
+    @Published private(set) var appearanceScheduleRevision: Int = 0
+    @Published private(set) var appearanceScheduleRecentlyDisabled = false
+    @Published private(set) var appearanceClockTick: Int = 0
 
     @Published private(set) var sleepDisabled: Bool?
-    @Published private(set) var changingSleep = false
+    @Published private(set) var changingSleep = false {
+        didSet {
+            // Reject snapshots taken before or during an authorization prompt.
+            sleepRevision &+= 1
+            if changingSleep { syncLidDisplaySleep() }
+        }
+    }
     @Published private(set) var hasSleepRule: Bool = false
+    @Published private(set) var lidAutoDisplaySleep: Bool = false
 
     @Published private(set) var keepAwakeEnabled = false
     @Published var keepAwakeDuration: KeepAwakeDuration = .indefinite
@@ -189,14 +235,115 @@ final class QuickSwitchModel: ObservableObject {
     @Published private(set) var audioAppRows: [AppAudioRowState] = []
     @Published private(set) var supportsPerAppVolume: Bool = false
 
+    private static let lidDisplaySleepFailureMessage = "合盖后未能确认屏幕已熄灭，系统仍保持唤醒。"
     private let controller: any FeatureControlling
     private let sleepControl: any SleepControlling
+    private let lidDisplaySleep: LidDisplaySleep?
+    private var sleepRevision = 0
     private let loginItem: any LoginItemControlling
     private let keepAwakeController: any KeepAwakeControlling
     private let audioControl: any AudioControlling
+    private let appearanceControl: any AppearanceControlling
+    private let appearanceTimerScheduler: any AppearanceScheduleTimerScheduling
+    private let nowProvider: @Sendable () -> Date
+    private let calendarProvider: @Sendable () -> Calendar
+    private let localeProvider: @Sendable () -> Locale
     private let userDefaults: UserDefaults
 
+    private enum AppearanceWriteSource: Equatable {
+        case manual(allowAutomaticOverride: Bool)
+        case scheduleRestore(scheduleVersion: UInt64)
+        case scheduleTimer(scheduledFor: Date, scheduleVersion: UInt64)
+
+        var isManual: Bool {
+            if case .manual = self { return true }
+            return false
+        }
+
+        var isScheduledAction: Bool {
+            !isManual
+        }
+
+        var scheduleVersion: UInt64? {
+            switch self {
+            case .manual: return nil
+            case .scheduleRestore(let version): return version
+            case .scheduleTimer(_, let version): return version
+            }
+        }
+    }
+
+    private struct PendingAppearanceIntent {
+        let target: SystemAppearance
+        let source: AppearanceWriteSource
+        let requestID: UInt64
+    }
+
+    private final class AppearanceCancelState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var shutDown = false
+        private var scheduleConfigVersion: UInt64 = 0
+        private var saveGeneration: UInt64 = 0
+
+        func markShutDown() {
+            lock.lock()
+            shutDown = true
+            scheduleConfigVersion &+= 1
+            saveGeneration &+= 1
+            lock.unlock()
+        }
+
+        func updateScheduleConfigVersion(_ version: UInt64) {
+            lock.lock()
+            scheduleConfigVersion = version
+            lock.unlock()
+        }
+
+        func updateSaveGeneration(_ generation: UInt64) {
+            lock.lock()
+            saveGeneration = generation
+            lock.unlock()
+        }
+
+        func isShutDown() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return shutDown
+        }
+
+        func isSaveCancelled(generation: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return shutDown || saveGeneration != generation
+        }
+
+        func isScheduledWriteCancelled(version: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return shutDown || scheduleConfigVersion != version
+        }
+    }
+
+    private let appearanceCancelState = AppearanceCancelState()
+    private var appearanceObservation: AnyCancellable?
+    private var switchingIndicatorTask: Task<Void, Never>?
+    private var appearanceRevision: UInt64 = 0
+    private var appearanceRequestID: UInt64 = 0
+    private var appearanceScheduleGeneration: UInt64 = 0
+    private var appearanceScheduleConfigVersion: UInt64 = 0
+    private var appearanceSaveGeneration: UInt64 = 0
+    private var pendingAppearanceIntent: PendingAppearanceIntent?
+    private var activeAppearanceIntentSource: AppearanceWriteSource?
+    private var activeAppearanceIntentTarget: SystemAppearance?
+    private var selfWriteSuppression: (target: SystemAppearance, untilUptime: TimeInterval)?
+    private var isBootstrappingAppearance = false
+    private var appearanceErrorPresented = false
+
     private var desiredFeatureStates: [QuickSwitchFeature: Bool] = [:]
+    private var featureSettleTasks: [QuickSwitchFeature: Task<Void, Never>] = [:]
+    private var featureGenerations: [QuickSwitchFeature: UInt64] = [:]
+    private var outputAudioGeneration: UInt64 = 0
+    private var alertAudioGeneration: UInt64 = 0
     private var keepAwakeTask: Task<Void, Never>?
     private var keepAwakeTimerID: UUID?
     private var opacitySaveTask: Task<Void, Never>?
@@ -251,16 +398,28 @@ final class QuickSwitchModel: ObservableObject {
     init(
         controller: any FeatureControlling = SystemFeatureController(),
         sleepControl: any SleepControlling = LiveSleepControl(),
+        lidDisplaySystem: LidDisplaySystem? = nil,
         loginItem: any LoginItemControlling = LiveLoginItemControl(),
         keepAwakeController: any KeepAwakeControlling = KeepAwakeController(),
         audioControl: any AudioControlling = SystemAudioController(),
+        appearanceControl: any AppearanceControlling = SystemAppearanceController.shared,
+        appearanceTimerScheduler: (any AppearanceScheduleTimerScheduling)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        calendarProvider: @escaping @Sendable () -> Calendar = { .autoupdatingCurrent },
+        localeProvider: @escaping @Sendable () -> Locale = { .autoupdatingCurrent },
         userDefaults: UserDefaults = .standard
     ) {
         self.controller = controller
         self.sleepControl = sleepControl
+        self.lidDisplaySleep = lidDisplaySystem.map { LidDisplaySleep(system: $0, sleepControl: sleepControl) }
         self.loginItem = loginItem
         self.keepAwakeController = keepAwakeController
         self.audioControl = audioControl
+        self.appearanceControl = appearanceControl
+        self.appearanceTimerScheduler = appearanceTimerScheduler ?? RunLoopAppearanceTimerScheduler()
+        self.nowProvider = nowProvider
+        self.calendarProvider = calendarProvider
+        self.localeProvider = localeProvider
         self.userDefaults = userDefaults
 
         let saved = userDefaults.stringArray(forKey: Self.hiddenItemsDefaultsKey) ?? []
@@ -279,13 +438,54 @@ final class QuickSwitchModel: ObservableObject {
             pendingOpacityToSave = nil
         }
 
+        // Default off so closed-lid remote desktop tools are never interrupted unexpectedly.
+        lidAutoDisplaySleep = userDefaults.bool(forKey: Self.lidAutoDisplaySleepDefaultsKey)
+
+        let loadedAppearance = AppearanceSchedulePersistence.load(from: userDefaults)
+        appearanceSchedule = loadedAppearance.config
+        appearanceSchedulePauseReason = loadedAppearance.pauseReason
+        appearanceManualOverride = loadedAppearance.override
+        appearanceScheduleRevision = loadedAppearance.revision
+        draftLightTimeMinutes = loadedAppearance.config.lightTimeMinutes
+        draftDarkTimeMinutes = loadedAppearance.config.darkTimeMinutes
+        if loadedAppearance.wasCorrupted {
+            recordAppearanceError(PanelError(
+                "检测到深色模式定时配置损坏，已停用定时计划，请重新设置。",
+                tag: .appearanceCorrupted
+            ))
+        }
+
         hasSleepRule = sleepControl.installed
+        lidDisplaySleep?.onFailure = { [weak self] in
+            guard let self, !self.isShutDown, self.sleepError == nil else { return }
+            self.recordSleepError(Self.lidDisplaySleepFailureMessage)
+        }
+        lidDisplaySleep?.onConfirmed = { [weak self] in
+            guard let self, !self.isShutDown,
+                  self.sleepError?.message == Self.lidDisplaySleepFailureMessage else { return }
+            self.recordSleepError(nil)
+        }
+        lidDisplaySleep?.onExternalSleepRestored = { [weak self] in
+            guard let self, !self.isShutDown, !self.changingSleep else { return }
+            self.refreshAsync()
+        }
         audioControl.onSystemAudioChanged = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.scheduleAudioRefreshFromHardwareEvent()
             }
         }
+        let initialAppearance = appearanceControl.readSnapshot()
+        currentAppearance = initialAppearance.appearance
+        appearancePolicy = initialAppearance.policy
+        appearanceObservation = appearanceControl.observeChanges { [weak self] event in
+            self?.handleAppearanceObservationEvent(event)
+        }
+        isBootstrappingAppearance = true
         refresh()
+        isBootstrappingAppearance = false
+        if appearanceSchedule.isEnabled {
+            reconcileAppearanceSchedule(reason: .startup)
+        }
     }
 
     private func scheduleAudioRefreshFromHardwareEvent() {
@@ -362,7 +562,28 @@ final class QuickSwitchModel: ObservableObject {
                 audioErrorPresented = true
             }
         }
+        if appearanceError != nil {
+            if appearanceErrorPresented && !isSwitchingAppearance && !isSavingAppearanceSchedule {
+                appearanceError = nil
+                appearanceErrorPresented = false
+            } else {
+                appearanceErrorPresented = true
+            }
+        }
 
+        cancelAppearanceScheduleDraft()
+        if !isSavingAppearanceSchedule && isMainAppearanceScheduleExpanded {
+            isMainAppearanceScheduleExpanded = false
+        }
+        if pendingAutomaticSwitchTarget != nil {
+            pendingAutomaticSwitchTarget = nil
+        }
+        if appearanceScheduleRecentlyDisabled {
+            appearanceScheduleRecentlyDisabled = false
+        }
+        if appearanceSchedule.isEnabled {
+            appearanceClockTick &+= 1
+        }
         updateKeepAwakeRemainingMinutes()
         refreshAsync()
     }
@@ -370,6 +591,16 @@ final class QuickSwitchModel: ObservableObject {
     func onPanelClose() {
         isPanelOpen = false
         showingOutputDevices = false
+        cancelAppearanceScheduleDraft()
+        if !isSavingAppearanceSchedule && isMainAppearanceScheduleExpanded {
+            isMainAppearanceScheduleExpanded = false
+        }
+        if pendingAutomaticSwitchTarget != nil {
+            pendingAutomaticSwitchTarget = nil
+        }
+        if appearanceScheduleRecentlyDisabled {
+            appearanceScheduleRecentlyDisabled = false
+        }
         audioChangeDebounceTask?.cancel()
         audioChangeDebounceTask = nil
         flushPendingPreferences()
@@ -377,7 +608,30 @@ final class QuickSwitchModel: ObservableObject {
 
     func shutdown() {
         isShutDown = true
+        appearanceCancelState.markShutDown()
+        syncLidDisplaySleep()
+        appearanceScheduleGeneration &+= 1
+        appearanceScheduleConfigVersion &+= 1
+        appearanceRequestID &+= 1
+        appearanceSaveGeneration &+= 1
+        appearanceTimerScheduler.cancel()
+        appearanceObservation = nil
+        switchingIndicatorTask?.cancel()
+        switchingIndicatorTask = nil
+        pendingAppearanceIntent = nil
+        activeAppearanceIntentSource = nil
+        activeAppearanceIntentTarget = nil
+        pendingAppearanceTarget = nil
+        pendingAutomaticSwitchTarget = nil
+        isSwitchingAppearance = false
+        showSwitchingAppearanceIndicator = false
+        isSavingAppearanceSchedule = false
+        isRequestingAppearancePermission = false
         desiredFeatureStates.removeAll()
+        for task in featureSettleTasks.values {
+            task.cancel()
+        }
+        featureSettleTasks.removeAll()
         pendingAppAudioWrites.removeAll()
         pendingOutputIntent = nil
         pendingAlertVolume = nil
@@ -422,43 +676,92 @@ final class QuickSwitchModel: ObservableObject {
         audioErrorPresented = false
     }
 
+    func dismissAppearanceError() {
+        appearanceError = nil
+        appearanceErrorPresented = false
+    }
+
+    private func recordAppearanceError(_ error: PanelError?) {
+        if appearanceError != error {
+            appearanceError = error
+        }
+        appearanceErrorPresented = (error != nil) && isPanelOpen
+    }
+
+    private func recordAppearanceControlError(_ error: AppearanceControlError) {
+        let tag: PanelErrorTag?
+        switch error {
+        case .policyAutomatic:
+            tag = .appearanceSchedulePaused
+        case .policyUnknown:
+            tag = .appearancePolicyConflict
+        default:
+            tag = nil
+        }
+        recordAppearanceError(PanelError(
+            error.message,
+            isWarning: false,
+            needsAutomationPermission: error.needsAutomationPermission,
+            needsAudioCapturePermission: false,
+            needsAppearanceSettings: error.needsAppearanceSettings,
+            tag: tag
+        ))
+    }
+
     private func recordFeatureError(_ error: PanelError?) {
-        featureError = error
+        if featureError != error {
+            featureError = error
+        }
         featureErrorPresented = (error != nil) && isPanelOpen
     }
 
     private func recordSleepError(_ message: String?) {
         guard let message else {
-            sleepError = nil
+            if sleepError != nil {
+                sleepError = nil
+            }
             sleepErrorPresented = false
             return
         }
-        sleepError = PanelError(message, isWarning: message == "已取消授权。")
+        let next = PanelError(message, isWarning: message == "已取消授权。")
+        if sleepError != next {
+            sleepError = next
+        }
         sleepErrorPresented = isPanelOpen
     }
 
     private func recordLoginItemError(_ message: String?) {
         guard let message else {
-            loginItemError = nil
+            if loginItemError != nil {
+                loginItemError = nil
+            }
             loginItemErrorPresented = false
             return
         }
-        loginItemError = PanelError(message)
+        let next = PanelError(message)
+        if loginItemError != next {
+            loginItemError = next
+        }
         loginItemErrorPresented = isPanelOpen
     }
 
     private func recordAudioError(_ error: AudioControlError?) {
         guard let error else {
-            audioError = nil
+            if audioError != nil {
+                audioError = nil
+            }
             audioErrorPresented = false
             return
         }
-        audioError = PanelError(
+        let next = PanelError(
             error.message,
             isWarning: false,
             needsAutomationPermission: false,
             needsAudioCapturePermission: error.needsAudioCapturePermission
         )
+        if audioError != next {
+            audioError = next
+        }
         audioErrorPresented = isPanelOpen
     }
 
@@ -469,7 +772,7 @@ final class QuickSwitchModel: ObservableObject {
     }
 
     var hasVisibleDesktopSection: Bool {
-        isVisible(.desktopIcons) || isVisible(.desktopWidgets) || isVisible(.dock)
+        isVisible(.desktopIcons) || isVisible(.desktopWidgets) || isVisible(.dock) || isVisible(.darkMode)
     }
 
     var hasVisiblePowerSection: Bool {
@@ -513,6 +816,7 @@ final class QuickSwitchModel: ObservableObject {
         case .desktopIcons: return states[.desktopIcons] == true
         case .desktopWidgets: return states[.desktopWidgets] == true
         case .dock: return states[.dock] == true
+        case .darkMode: return currentAppearance == .dark
         case .keepAwake: return keepAwakeEnabled
         case .lidSleep: return sleepDisabled == true
         case .soundControl: return outputMuted || inputMuted || hasAdjustedApps
@@ -625,6 +929,7 @@ final class QuickSwitchModel: ObservableObject {
             }
         }
 
+        outputAudioGeneration &+= 1
         outputVolume = effective
         if effective >= cutoff {
             let needsExplicitUnmute = outputMuted || pendingOutputIntent?.muted == true
@@ -642,6 +947,7 @@ final class QuickSwitchModel: ObservableObject {
     func toggleOutputMute() {
         guard !isShutDown else { return }
         let cutoff = AudioThresholds.outputMuteCutoffDouble
+        outputAudioGeneration &+= 1
         if outputVolume < cutoff {
             // Set the destination level before unmuting to avoid an audible jump.
             let restore = lastOutputByDevice[outputKey] ?? 0.5
@@ -693,6 +999,7 @@ final class QuickSwitchModel: ObservableObject {
                     }
                     return nil
                 }.value
+                self.outputAudioGeneration &+= 1
                 if let error, self.pendingOutputIntent == nil {
                     self.outputVolumeHoldUntil = 0
                     self.recordAudioError(error)
@@ -711,6 +1018,7 @@ final class QuickSwitchModel: ObservableObject {
             showingOutputDevices = false
             return
         }
+        outputAudioGeneration &+= 1
         outputVolumeHoldUntil = 0
         defaultOutputDeviceID = device.id
         showingOutputDevices = false
@@ -768,6 +1076,7 @@ final class QuickSwitchModel: ObservableObject {
             }
         }
 
+        alertAudioGeneration &+= 1
         alertVolume = effective
         alertVolumeHoldUntil = CACurrentMediaTime() + 0.35
         pendingAlertVolume = Float(effective)
@@ -783,6 +1092,7 @@ final class QuickSwitchModel: ObservableObject {
                 let err = await Task.detached(priority: .userInitiated) {
                     service.setAlertVolume(target)
                 }.value
+                self.alertAudioGeneration &+= 1
                 if let err, self.pendingAlertVolume == nil {
                     self.alertVolumeHoldUntil = 0
                     self.recordAudioError(err)
@@ -1045,13 +1355,17 @@ final class QuickSwitchModel: ObservableObject {
         }
     }
 
-    private func applyAudioSnapshot(_ audio: SystemAudioSnapshot) {
+    private func applyAudioSnapshot(
+        _ audio: SystemAudioSnapshot,
+        includeOutputAudio: Bool = true,
+        includeAlertAudio: Bool = true
+    ) {
         let now = CACurrentMediaTime()
 
         if outputDevices != audio.outputDevices {
             outputDevices = audio.outputDevices
         }
-        if defaultOutputDeviceID != audio.defaultOutputDeviceID {
+        if includeOutputAudio && defaultOutputDeviceID != audio.defaultOutputDeviceID {
             outputVolumeHoldUntil = 0
             defaultOutputDeviceID = audio.defaultOutputDeviceID
         }
@@ -1059,7 +1373,7 @@ final class QuickSwitchModel: ObservableObject {
             canControlOutputVolume = audio.canControlOutputVolume
         }
         let cutoff = AudioThresholds.outputMuteCutoffDouble
-        if !outputVolumeInFlight && now >= outputVolumeHoldUntil {
+        if includeOutputAudio && !outputVolumeInFlight && now >= outputVolumeHoldUntil {
             let rawVol = Double(audio.outputVolume)
             let newVol = rawVol < cutoff ? 0.0 : rawVol
             if outputVolume != newVol {
@@ -1072,7 +1386,7 @@ final class QuickSwitchModel: ObservableObject {
                 outputMuted = audio.outputMuted
             }
         }
-        if !alertVolumeInFlight && now >= alertVolumeHoldUntil {
+        if includeAlertAudio && !alertVolumeInFlight && now >= alertVolumeHoldUntil {
             let rawAlert = Double(audio.alertVolume)
             let newAlert = rawAlert < cutoff ? 0.0 : rawAlert
             if alertVolume != newAlert {
@@ -1290,6 +1604,28 @@ final class QuickSwitchModel: ObservableObject {
         })
     }
 
+    var lidAutoDisplaySleepBinding: Binding<Bool> {
+        Binding(get: { self.lidAutoDisplaySleep }, set: { enabled in
+            self.setLidAutoDisplaySleep(enabled)
+        })
+    }
+
+    func setLidAutoDisplaySleep(_ enabled: Bool) {
+        guard !isShutDown else { return }
+        guard lidAutoDisplaySleep != enabled else { return }
+        lidAutoDisplaySleep = enabled
+        userDefaults.set(enabled, forKey: Self.lidAutoDisplaySleepDefaultsKey)
+        if !enabled && sleepError?.message == Self.lidDisplaySleepFailureMessage {
+            recordSleepError(nil)
+        }
+        syncLidDisplaySleep()
+    }
+
+    private func syncLidDisplaySleep() {
+        let active = !isShutDown && !changingSleep && sleepDisabled == true && lidAutoDisplaySleep
+        lidDisplaySleep?.setEnabled(active)
+    }
+
     func setSleepDisabled(_ enabled: Bool) {
         guard !isShutDown, !changingSleep else { return }
         let current = sleepControl.read()
@@ -1318,9 +1654,12 @@ final class QuickSwitchModel: ObservableObject {
     var sleepDetail: String {
         if changingSleep { return "正在更新设置…" }
         switch sleepDisabled {
-        case true: return "退出后仍生效，装包前请关闭"
-        case false: return hasSleepRule ? "同时禁用合盖与闲置睡眠" : "首次开启需管理员授权，之后免密"
-        case nil: return "无法读取系统睡眠状态"
+        case true:
+            return lidAutoDisplaySleep ? "合盖自动熄屏，退出后仍不休眠" : "退出后仍生效，装包前请关闭"
+        case false:
+            return hasSleepRule ? "同时禁用合盖与闲置睡眠" : "首次开启需管理员授权，之后免密"
+        case nil:
+            return "无法读取系统睡眠状态"
         }
     }
 
@@ -1342,23 +1681,40 @@ final class QuickSwitchModel: ObservableObject {
         let sleepDisabled: Bool?
         let features: [QuickSwitchFeature: Bool]
         let audio: SystemAudioSnapshot
+        let appearance: SystemAppearanceSnapshot
         let loginEnabled: Bool
         let loginRequiresApproval: Bool
     }
 
-    private func applySnapshot(_ snapshot: RefreshSnapshot) {
-        if !changingSleep {
+    private func applySnapshot(
+        _ snapshot: RefreshSnapshot,
+        includeSleep: Bool = true,
+        includeAppearance: Bool = true,
+        capturedFeatureGenerations: [QuickSwitchFeature: UInt64]? = nil,
+        includeOutputAudio: Bool = true,
+        includeAlertAudio: Bool = true
+    ) {
+        if includeSleep && !changingSleep && !isShutDown {
             if hasSleepRule != snapshot.hasSleepRule {
                 hasSleepRule = snapshot.hasSleepRule
             }
             if sleepDisabled != snapshot.sleepDisabled {
                 sleepDisabled = snapshot.sleepDisabled
             }
+            if sleepDisabled == false && sleepError?.message == Self.lidDisplaySleepFailureMessage {
+                recordSleepError(nil)
+            }
+            syncLidDisplaySleep()
         }
         var updatedStates = states
         var statesChanged = false
         for feature in QuickSwitchFeature.allCases {
-            if !inFlightFeatures.contains(feature), let value = snapshot.features[feature] {
+            let featureGenMatches = capturedFeatureGenerations == nil
+                || capturedFeatureGenerations?[feature, default: 0] == featureGenerations[feature, default: 0]
+            if featureGenMatches,
+               !inFlightFeatures.contains(feature),
+               featureSettleTasks[feature] == nil,
+               let value = snapshot.features[feature] {
                 if updatedStates[feature] != value {
                     updatedStates[feature] = value
                     statesChanged = true
@@ -1368,7 +1724,14 @@ final class QuickSwitchModel: ObservableObject {
         if statesChanged {
             states = updatedStates
         }
-        applyAudioSnapshot(snapshot.audio)
+        if includeAppearance && !isShutDown {
+            reconcileObservedAppearanceSnapshot(snapshot.appearance, treatChangeAsExternal: true)
+        }
+        applyAudioSnapshot(
+            snapshot.audio,
+            includeOutputAudio: includeOutputAudio,
+            includeAlertAudio: includeAlertAudio
+        )
         if launchAtLogin != snapshot.loginEnabled {
             launchAtLogin = snapshot.loginEnabled
         }
@@ -1385,6 +1748,7 @@ final class QuickSwitchModel: ObservableObject {
             sleepDisabled: sleepControl.read(),
             features: controller.readSnapshot(),
             audio: audioControl.readSnapshot(),
+            appearance: appearanceControl.readSnapshot(),
             loginEnabled: loginStatus == .enabled,
             loginRequiresApproval: loginStatus == .requiresApproval
         )
@@ -1402,10 +1766,16 @@ final class QuickSwitchModel: ObservableObject {
             return
         }
         let generation = inputGeneration
+        let revision = sleepRevision
+        let appRev = appearanceRevision
+        let capturedFeatureGenerations = featureGenerations
+        let capturedOutputAudioGen = outputAudioGeneration
+        let capturedAlertAudioGen = alertAudioGeneration
         let featureController = controller
         let sleepService = sleepControl
         let loginService = loginItem
         let audioService = audioControl
+        let appearanceService = appearanceControl
         refreshTaskInFlight = Task { [weak self] in
             let snapshot = await Task.detached(priority: .userInitiated) {
                 let loginStatus = loginService.status
@@ -1414,6 +1784,7 @@ final class QuickSwitchModel: ObservableObject {
                     sleepDisabled: sleepService.read(),
                     features: featureController.readSnapshot(),
                     audio: audioService.readSnapshot(),
+                    appearance: appearanceService.readSnapshot(),
                     loginEnabled: loginStatus == .enabled,
                     loginRequiresApproval: loginStatus == .requiresApproval
                 )
@@ -1422,7 +1793,14 @@ final class QuickSwitchModel: ObservableObject {
             self.refreshTaskInFlight = nil
             guard !Task.isCancelled, !self.isShutDown else { return }
             if generation == self.inputGeneration {
-                self.applySnapshot(snapshot)
+                self.applySnapshot(
+                    snapshot,
+                    includeSleep: revision == self.sleepRevision,
+                    includeAppearance: appRev == self.appearanceRevision,
+                    capturedFeatureGenerations: capturedFeatureGenerations,
+                    includeOutputAudio: capturedOutputAudioGen == self.outputAudioGeneration,
+                    includeAlertAudio: capturedAlertAudioGen == self.alertAudioGeneration
+                )
             } else if let error = snapshot.audio.lastTapReconcileError {
                 self.recordAudioError(error)
             }
@@ -1437,16 +1815,37 @@ final class QuickSwitchModel: ObservableObject {
 
     func set(_ enabled: Bool, for feature: QuickSwitchFeature) {
         guard !isShutDown else { return }
+        featureGenerations[feature, default: 0] &+= 1
         states[feature] = enabled
         desiredFeatureStates[feature] = enabled
         recordFeatureError(nil)
 
         guard !inFlightFeatures.contains(feature) else { return }
+
+        let settleDelay = controller.visualSettleDelay(for: feature)
+        if settleDelay > 0 {
+            featureSettleTasks[feature]?.cancel()
+            let delayMs = max(1, Int(round(settleDelay * 1000)))
+            featureSettleTasks[feature] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self, !self.isShutDown else { return }
+                self.featureSettleTasks.removeValue(forKey: feature)
+                self.drainDesiredFeatureWrites(for: feature)
+            }
+            return
+        }
+
+        drainDesiredFeatureWrites(for: feature)
+    }
+
+    private func drainDesiredFeatureWrites(for feature: QuickSwitchFeature) {
+        guard !isShutDown, !inFlightFeatures.contains(feature), desiredFeatureStates[feature] != nil else { return }
         inFlightFeatures.insert(feature)
         let featureController = controller
 
         Task { [weak self] in
             guard let self else { return }
+            var lastObserved: Bool?
             while !self.isShutDown, let target = self.desiredFeatureStates[feature] {
                 self.desiredFeatureStates.removeValue(forKey: feature)
                 let outcome: (error: FeatureApplyError?, observed: Bool) = await Task.detached(priority: .userInitiated) {
@@ -1457,15 +1856,26 @@ final class QuickSwitchModel: ObservableObject {
                     return (err, featureController.isEnabled(feature))
                 }.value
 
+                self.featureGenerations[feature, default: 0] &+= 1
+
                 guard !self.isShutDown else {
                     self.inFlightFeatures.remove(feature)
                     return
                 }
 
+                lastObserved = outcome.observed
+
                 if let error = outcome.error {
+                    // If the user explicitly queued a newer intent while this write was running,
+                    // drain that latest intent instead of discarding it on the stale error.
+                    if self.desiredFeatureStates[feature] != nil {
+                        continue
+                    }
                     self.desiredFeatureStates.removeValue(forKey: feature)
                     self.inFlightFeatures.remove(feature)
-                    self.states[feature] = outcome.observed
+                    if self.states[feature] != outcome.observed {
+                        self.states[feature] = outcome.observed
+                    }
                     self.recordFeatureError(PanelError(
                         error.message,
                         isWarning: false,
@@ -1475,13 +1885,15 @@ final class QuickSwitchModel: ObservableObject {
                 }
 
                 // If user queued another intent while this write was running, keep draining.
-                if self.desiredFeatureStates[feature] == nil {
+                if self.desiredFeatureStates[feature] == nil, self.states[feature] != outcome.observed {
                     self.states[feature] = outcome.observed
                 }
             }
             self.inFlightFeatures.remove(feature)
             guard !self.isShutDown else { return }
-            self.states[feature] = featureController.isEnabled(feature)
+            if let lastObserved, self.states[feature] != lastObserved {
+                self.states[feature] = lastObserved
+            }
         }
     }
 
@@ -1524,6 +1936,1330 @@ final class QuickSwitchModel: ObservableObject {
         }
         if let fallback = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(fallback)
+        }
+    }
+
+    func openAppearanceSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Appearance-Settings.extension"),
+           NSWorkspace.shared.open(url) {
+            return
+        }
+        if let fallback = URL(string: "x-apple.systempreferences:com.apple.preference.general") {
+            NSWorkspace.shared.open(fallback)
+        }
+    }
+
+    // MARK: - Dark Mode & Custom Appearance Schedule
+
+    enum AppearanceReconcileReason {
+        case startup
+        case systemWake
+        case clockOrTimeZoneChanged
+        case calendarDayChanged
+        case scheduleSaved
+        case scheduleResumed
+        case scheduleRestored
+    }
+
+    var isAppearanceScheduleRunning: Bool {
+        appearanceSchedule.isEnabled && appearanceSchedulePauseReason == nil
+    }
+
+    var isAppearanceSchedulePaused: Bool {
+        appearanceSchedule.isEnabled && appearanceSchedulePauseReason != nil
+    }
+
+    var showAppearanceScheduleEditor: Bool {
+        appearanceSchedule.isEnabled || isEditingAppearanceScheduleDraft
+    }
+
+    var draftTimesConflict: Bool {
+        draftLightTimeMinutes == draftDarkTimeMinutes
+    }
+
+    var hasUnsavedAppearanceScheduleDraft: Bool {
+        if !appearanceSchedule.isEnabled {
+            return isEditingAppearanceScheduleDraft
+        }
+        return draftLightTimeMinutes != appearanceSchedule.lightTimeMinutes
+            || draftDarkTimeMinutes != appearanceSchedule.darkTimeMinutes
+    }
+
+    var canSaveAppearanceScheduleDraft: Bool {
+        hasUnsavedAppearanceScheduleDraft
+            && !draftTimesConflict
+            && appearancePolicy == .fixed
+            && !isSavingAppearanceSchedule
+            && !isRequestingAppearancePermission
+    }
+
+    var isDarkModeControlDisabled: Bool {
+        currentAppearance == nil || isSavingAppearanceSchedule
+    }
+
+    var darkModeBinding: Binding<Bool> {
+        Binding(
+            get: { (self.pendingAppearanceTarget ?? self.currentAppearance) == .dark },
+            set: { newValue in
+                self.requestManualAppearanceToggle(to: newValue ? .dark : .light)
+            }
+        )
+    }
+
+    var darkModeIconSymbol: String {
+        let effective = pendingAppearanceTarget ?? currentAppearance
+        return effective == .dark ? "moon.fill" : "sun.max.fill"
+    }
+
+    var appearanceScheduleCompactRangeText: String {
+        let cal = calendarProvider()
+        let loc = localeProvider()
+        let ref = nowProvider()
+        let lightText = AppearanceTimeFormatter.shortMinutesString(
+            appearanceSchedule.lightTimeMinutes,
+            calendar: cal,
+            locale: loc,
+            reference: ref
+        )
+        let darkText = AppearanceTimeFormatter.shortMinutesString(
+            appearanceSchedule.darkTimeMinutes,
+            calendar: cal,
+            locale: loc,
+            reference: ref
+        )
+        return "\(lightText) 浅 · \(darkText) 深"
+    }
+
+    var isMainScheduleDrawerVisible: Bool {
+        isEditingAppearanceScheduleDraft
+            || isMainAppearanceScheduleExpanded
+            || hasUnsavedAppearanceScheduleDraft
+    }
+
+    func toggleMainAppearanceScheduleExpanded() {
+        guard !isShutDown, !isSavingAppearanceSchedule else { return }
+        if !appearanceSchedule.isEnabled {
+            setAppearanceScheduleToggle(true)
+            return
+        }
+        if isMainAppearanceScheduleExpanded {
+            cancelAppearanceScheduleDraft()
+            isMainAppearanceScheduleExpanded = false
+        } else {
+            let latest = appearanceControl.readSnapshot()
+            reconcileObservedAppearanceSnapshot(latest, treatChangeAsExternal: true)
+            isMainAppearanceScheduleExpanded = true
+        }
+    }
+
+    var appearanceScheduleToggleBinding: Binding<Bool> {
+        Binding(
+            get: { self.showAppearanceScheduleEditor },
+            set: { self.setAppearanceScheduleToggle($0) }
+        )
+    }
+
+    var draftLightTimeDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                AppearanceTimeFormatter.dateForPicker(
+                    minutes: self.draftLightTimeMinutes,
+                    calendar: self.calendarProvider(),
+                    reference: self.nowProvider()
+                )
+            },
+            set: { newDate in
+                let minutes = AppearanceTimeFormatter.minutesFromPicker(
+                    newDate,
+                    calendar: self.calendarProvider()
+                )
+                if self.draftLightTimeMinutes != minutes {
+                    self.draftLightTimeMinutes = minutes
+                }
+            }
+        )
+    }
+
+    var draftDarkTimeDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                AppearanceTimeFormatter.dateForPicker(
+                    minutes: self.draftDarkTimeMinutes,
+                    calendar: self.calendarProvider(),
+                    reference: self.nowProvider()
+                )
+            },
+            set: { newDate in
+                let minutes = AppearanceTimeFormatter.minutesFromPicker(
+                    newDate,
+                    calendar: self.calendarProvider()
+                )
+                if self.draftDarkTimeMinutes != minutes {
+                    self.draftDarkTimeMinutes = minutes
+                }
+            }
+        )
+    }
+
+    var currentScheduleEvaluation: AppearanceScheduleEvaluation? {
+        guard appearanceSchedule.isEnabled else { return nil }
+        return AppearanceScheduleEngine.evaluate(
+            config: appearanceSchedule,
+            at: nowProvider(),
+            calendar: calendarProvider(),
+            override: appearanceManualOverride
+        )
+    }
+
+    var darkModeSubtitle: String {
+        _ = appearanceClockTick
+        if showSwitchingAppearanceIndicator || isSavingAppearanceSchedule {
+            return "正在切换…"
+        }
+        guard let currentAppearance else {
+            return "暂时无法读取系统外观"
+        }
+        if appearanceSchedule.isEnabled, let pause = appearanceSchedulePauseReason {
+            return pause.shortStatus
+        }
+        if isAppearanceScheduleRunning, let eval = currentScheduleEvaluation {
+            let now = nowProvider()
+            let cal = calendarProvider()
+            let loc = localeProvider()
+            if let override = eval.effectiveOverride {
+                let when = AppearanceTimeFormatter.relativeDateTimeString(
+                    for: override.expiresAt,
+                    now: now,
+                    calendar: cal,
+                    locale: loc,
+                    includeTodayPrefix: false
+                )
+                let candidate = "临时\(override.appearance.displayName) · \(when) 恢复计划"
+                if candidate.count > 19 {
+                    return "临时\(override.appearance.displayName) · \(when) 恢复"
+                }
+                return candidate
+            }
+            let when = AppearanceTimeFormatter.relativeDateTimeString(
+                for: eval.nextTransition.date,
+                now: now,
+                calendar: cal,
+                locale: loc,
+                includeTodayPrefix: false
+            )
+            return "\(when) 切换为\(eval.nextTransition.target.displayName)"
+        }
+        return currentAppearance == .dark ? "当前为深色" : "当前为浅色"
+    }
+
+    var darkModeAccessibilityDetail: String {
+        _ = appearanceClockTick
+        if showSwitchingAppearanceIndicator || isSavingAppearanceSchedule {
+            return "正在切换系统外观"
+        }
+        guard let currentAppearance else {
+            return "暂时无法读取系统外观"
+        }
+        if appearanceSchedule.isEnabled, let pause = appearanceSchedulePauseReason {
+            return "当前为\(currentAppearance.displayName)，\(pause.detailMessage)"
+        }
+        if isAppearanceScheduleRunning, let eval = currentScheduleEvaluation {
+            let now = nowProvider()
+            let cal = calendarProvider()
+            let loc = localeProvider()
+            if let override = eval.effectiveOverride {
+                let when = AppearanceTimeFormatter.relativeDateTimeString(
+                    for: override.expiresAt,
+                    now: now,
+                    calendar: cal,
+                    locale: loc,
+                    includeTodayPrefix: true
+                )
+                return "当前为临时\(override.appearance.displayName)，\(when) 恢复定时计划"
+            }
+            let when = AppearanceTimeFormatter.relativeDateTimeString(
+                for: eval.nextTransition.date,
+                now: now,
+                calendar: cal,
+                locale: loc,
+                includeTodayPrefix: true
+            )
+            return "当前为\(currentAppearance.displayName)，\(when) 切换为\(eval.nextTransition.target.displayName)"
+        }
+        return "当前为\(currentAppearance.displayName)"
+    }
+
+    var appearanceScheduleDraftPreviewText: String? {
+        _ = appearanceClockTick
+        guard hasUnsavedAppearanceScheduleDraft, !draftTimesConflict else { return nil }
+        let draftConfig = AppearanceScheduleConfig(
+            isEnabled: true,
+            lightTimeMinutes: draftLightTimeMinutes,
+            darkTimeMinutes: draftDarkTimeMinutes
+        )
+        let now = nowProvider()
+        let cal = calendarProvider()
+        let loc = localeProvider()
+        guard let eval = AppearanceScheduleEngine.evaluate(
+            config: draftConfig,
+            at: now,
+            calendar: cal,
+            override: nil
+        ) else { return nil }
+        let when = AppearanceTimeFormatter.relativeDateTimeString(
+            for: eval.nextTransition.date,
+            now: now,
+            calendar: cal,
+            locale: loc,
+            includeTodayPrefix: false
+        )
+        if currentAppearance == eval.activeTarget {
+            return "保存后保持\(eval.activeTarget.displayName)，\(when) 切换为\(eval.nextTransition.target.displayName)"
+        }
+        return "保存后立即切换为\(eval.activeTarget.displayName)，\(when) 切换为\(eval.nextTransition.target.displayName)"
+    }
+
+    var appearanceScheduleRunningSummaryText: String? {
+        _ = appearanceClockTick
+        guard isAppearanceScheduleRunning, let eval = currentScheduleEvaluation else { return nil }
+        let now = nowProvider()
+        let cal = calendarProvider()
+        let loc = localeProvider()
+        let currentName = currentAppearance?.displayName ?? eval.effectiveTarget.displayName
+        if let override = eval.effectiveOverride {
+            let when = AppearanceTimeFormatter.relativeDateTimeString(
+                for: override.expiresAt,
+                now: now,
+                calendar: cal,
+                locale: loc,
+                includeTodayPrefix: false
+            )
+            return "当前为临时\(override.appearance.displayName)，\(when) 恢复计划"
+        }
+        let when = AppearanceTimeFormatter.relativeDateTimeString(
+            for: eval.nextTransition.date,
+            now: now,
+            calendar: cal,
+            locale: loc,
+            includeTodayPrefix: false
+        )
+        return "当前为\(currentName)，\(when) 切换为\(eval.nextTransition.target.displayName)"
+    }
+
+    func requestManualAppearanceToggle(to target: SystemAppearance) {
+        guard !isShutDown, !isSavingAppearanceSchedule, currentAppearance != nil else { return }
+
+        let latest = appearanceControl.readSnapshot()
+        reconcileObservedAppearanceSnapshot(latest, treatChangeAsExternal: true)
+
+        if latest.policy == .automatic {
+            if isAppearanceScheduleRunning {
+                pauseAppearanceSchedule(.automaticPolicy)
+            }
+            pendingAutomaticSwitchTarget = target
+            return
+        }
+
+        if pendingAutomaticSwitchTarget != nil {
+            pendingAutomaticSwitchTarget = nil
+        }
+        enqueueAppearanceWrite(target: target, source: .manual(allowAutomaticOverride: false))
+    }
+
+    func confirmManualAppearanceSwitchFromAutomatic() {
+        guard !isShutDown, let target = pendingAutomaticSwitchTarget else { return }
+        pendingAutomaticSwitchTarget = nil
+        enqueueAppearanceWrite(target: target, source: .manual(allowAutomaticOverride: true))
+    }
+
+    func cancelManualAppearanceSwitchFromAutomatic() {
+        pendingAutomaticSwitchTarget = nil
+    }
+
+    func setAppearanceScheduleToggle(_ on: Bool) {
+        guard !isShutDown, !isSavingAppearanceSchedule else { return }
+        if on {
+            if !appearanceSchedule.isEnabled {
+                let latest = appearanceControl.readSnapshot()
+                reconcileObservedAppearanceSnapshot(latest, treatChangeAsExternal: true)
+                draftLightTimeMinutes = appearanceSchedule.lightTimeMinutes
+                draftDarkTimeMinutes = appearanceSchedule.darkTimeMinutes
+                isEditingAppearanceScheduleDraft = true
+                isMainAppearanceScheduleExpanded = true
+                appearanceScheduleRecentlyDisabled = false
+                recordAppearanceError(nil)
+            }
+        } else {
+            isEditingAppearanceScheduleDraft = false
+            isMainAppearanceScheduleExpanded = false
+            draftLightTimeMinutes = appearanceSchedule.lightTimeMinutes
+            draftDarkTimeMinutes = appearanceSchedule.darkTimeMinutes
+            if appearanceSchedule.isEnabled {
+                invalidateScheduledAppearanceOperations()
+                appearanceSchedule.isEnabled = false
+                appearanceSchedulePauseReason = nil
+                appearanceManualOverride = nil
+                appearanceScheduleRevision = AppearanceSchedulePersistence.nextRevision(after: appearanceScheduleRevision)
+                persistAppearanceSchedule()
+                appearanceScheduleRecentlyDisabled = true
+                if appearanceError?.needsAppearanceSettings == true
+                    || appearanceError?.tag == .appearanceSchedulePaused
+                    || appearanceError?.tag == .appearancePolicyConflict {
+                    recordAppearanceError(nil)
+                }
+            }
+        }
+    }
+
+    func cancelAppearanceScheduleDraft() {
+        guard !isSavingAppearanceSchedule else { return }
+        if isEditingAppearanceScheduleDraft {
+            isEditingAppearanceScheduleDraft = false
+        }
+        if isMainAppearanceScheduleExpanded {
+            isMainAppearanceScheduleExpanded = false
+        }
+        if draftLightTimeMinutes != appearanceSchedule.lightTimeMinutes {
+            draftLightTimeMinutes = appearanceSchedule.lightTimeMinutes
+        }
+        if draftDarkTimeMinutes != appearanceSchedule.darkTimeMinutes {
+            draftDarkTimeMinutes = appearanceSchedule.darkTimeMinutes
+        }
+    }
+
+    func recheckAppearancePolicy() {
+        guard !isShutDown else { return }
+        let latest = appearanceControl.readSnapshot()
+        reconcileObservedAppearanceSnapshot(latest, treatChangeAsExternal: true)
+        if latest.policy == .fixed {
+            if appearanceError?.needsAppearanceSettings == true
+                || appearanceError?.tag == .appearancePolicyConflict
+                || appearanceError?.tag == .appearanceSchedulePaused {
+                recordAppearanceError(nil)
+            }
+        }
+    }
+
+    func saveAndApplyAppearanceScheduleDraft() {
+        guard !isShutDown, !isSavingAppearanceSchedule, hasUnsavedAppearanceScheduleDraft, !draftTimesConflict else {
+            return
+        }
+        let latest = appearanceControl.readSnapshot()
+        if latest.appearance != nil, !isSwitchingAppearance {
+            currentAppearance = latest.appearance
+        }
+        appearancePolicy = latest.policy
+
+        switch latest.policy {
+        case .automatic:
+            recordAppearanceControlError(.policyAutomatic)
+            return
+        case .unknown:
+            recordAppearanceControlError(.policyUnknown)
+            return
+        case .fixed:
+            break
+        }
+
+        let candidate = AppearanceScheduleConfig(
+            isEnabled: true,
+            lightTimeMinutes: draftLightTimeMinutes,
+            darkTimeMinutes: draftDarkTimeMinutes
+        )
+        let wasEnabled = appearanceSchedule.isEnabled
+        appearanceSaveGeneration &+= 1
+        let saveGen = appearanceSaveGeneration
+        appearanceCancelState.updateSaveGeneration(saveGen)
+        appearanceRevision &+= 1
+        isSavingAppearanceSchedule = true
+        isRequestingAppearancePermission = true
+        recordAppearanceError(nil)
+
+        let service = appearanceControl
+        let cancelState = appearanceCancelState
+        let nowFn = nowProvider
+        let calFn = calendarProvider
+
+        Task { [weak self] in
+            // Execute permission check, policy verification, and immediate target apply (plus boundary
+            // catch-up if the clock crosses a transition while awaiting I/O) on one detached task to
+            // minimize thread hops and keep state transitions atomic.
+            let saveOutcome: (
+                permError: AppearanceControlError?,
+                applyError: AppearanceControlError?,
+                didWriteTarget: SystemAppearance?,
+                snapshot: SystemAppearanceSnapshot
+            ) = await Task.detached(priority: .userInitiated) {
+                if cancelState.isSaveCancelled(generation: saveGen) {
+                    return (nil, nil, nil, service.readSnapshot())
+                }
+                if let permError = service.ensureAutomationPermission(promptIfNeeded: true) {
+                    return (permError, nil, nil, service.readSnapshot())
+                }
+                if cancelState.isSaveCancelled(generation: saveGen) {
+                    return (nil, nil, nil, service.readSnapshot())
+                }
+
+                var snap = service.readSnapshot()
+                guard snap.policy == .fixed else {
+                    return (nil, snap.policy == .automatic ? .policyAutomatic : .policyUnknown, nil, snap)
+                }
+
+                var lastWrittenTarget: SystemAppearance?
+                for _ in 0..<2 {
+                    if cancelState.isSaveCancelled(generation: saveGen) {
+                        return (nil, nil, nil, snap)
+                    }
+                    guard let eval = AppearanceScheduleEngine.evaluate(
+                        config: candidate,
+                        at: nowFn(),
+                        calendar: calFn(),
+                        override: nil
+                    ) else {
+                        break
+                    }
+                    if snap.appearance == eval.activeTarget {
+                        break
+                    }
+                    let err = service.setAppearance(
+                        eval.activeTarget,
+                        mode: .userInteractiveFixedPolicyOnly,
+                        isCancelled: { cancelState.isSaveCancelled(generation: saveGen) }
+                    )
+                    if cancelState.isSaveCancelled(generation: saveGen) {
+                        return (nil, nil, nil, service.readSnapshot())
+                    }
+                    snap = service.readSnapshot()
+                    if let err {
+                        return (nil, err, nil, snap)
+                    }
+                    lastWrittenTarget = eval.activeTarget
+                    guard snap.policy == .fixed else {
+                        return (nil, snap.policy == .automatic ? .policyAutomatic : .policyUnknown, nil, snap)
+                    }
+                }
+                return (nil, nil, lastWrittenTarget, snap)
+            }.value
+
+            guard let self else { return }
+            guard !self.isShutDown, self.appearanceSaveGeneration == saveGen else {
+                self.isSavingAppearanceSchedule = false
+                self.isRequestingAppearancePermission = false
+                return
+            }
+
+            let finalSnapshot = saveOutcome.snapshot
+            self.isSavingAppearanceSchedule = false
+            self.isRequestingAppearancePermission = false
+            self.appearanceRevision &+= 1
+            self.currentAppearance = finalSnapshot.appearance
+            self.appearancePolicy = finalSnapshot.policy
+
+            if let permError = saveOutcome.permError {
+                if wasEnabled && permError == .permissionDenied {
+                    self.pauseAppearanceSchedule(.permissionDenied)
+                }
+                self.recordAppearanceControlError(permError)
+                return
+            }
+
+            if let applyError = saveOutcome.applyError {
+                if wasEnabled {
+                    if applyError == .permissionDenied {
+                        self.pauseAppearanceSchedule(.permissionDenied)
+                    } else if applyError == .policyAutomatic || finalSnapshot.policy == .automatic {
+                        self.pauseAppearanceSchedule(.automaticPolicy)
+                    } else if applyError == .policyUnknown || finalSnapshot.policy == .unknown {
+                        self.pauseAppearanceSchedule(.unknownPolicy)
+                    }
+                }
+                self.recordAppearanceControlError(applyError)
+                return
+            }
+
+            if let written = saveOutcome.didWriteTarget {
+                self.selfWriteSuppression = (target: written, untilUptime: CACurrentMediaTime() + 1.5)
+            }
+
+            self.invalidateScheduledAppearanceOperations()
+            self.appearanceSchedule = candidate
+            self.appearanceSchedulePauseReason = nil
+            self.appearanceManualOverride = nil
+            self.isEditingAppearanceScheduleDraft = false
+            self.isMainAppearanceScheduleExpanded = false
+            self.appearanceScheduleRecentlyDisabled = false
+            self.appearanceScheduleRevision = AppearanceSchedulePersistence.nextRevision(after: self.appearanceScheduleRevision)
+            self.persistAppearanceSchedule()
+            // Re-evaluate against the CURRENT clock so any boundary crossed at the handoff is caught up.
+            self.reconcileAppearanceSchedule(reason: .scheduleSaved)
+        }
+    }
+
+    func restoreAppearanceScheduleNow() {
+        guard !isShutDown, isAppearanceScheduleRunning, appearanceManualOverride != nil else { return }
+
+        let latest = appearanceControl.readSnapshot()
+        reconcileObservedAppearanceSnapshot(latest, treatChangeAsExternal: true)
+        guard isAppearanceScheduleRunning else { return }
+
+        switch latest.policy {
+        case .automatic:
+            pauseAppearanceSchedule(.automaticPolicy)
+            recordAppearanceControlError(.policyAutomatic)
+            return
+        case .unknown:
+            pauseAppearanceSchedule(.unknownPolicy)
+            recordAppearanceControlError(.policyUnknown)
+            return
+        case .fixed:
+            break
+        }
+
+        guard let eval = AppearanceScheduleEngine.evaluate(
+            config: appearanceSchedule,
+            at: nowProvider(),
+            calendar: calendarProvider(),
+            override: nil
+        ) else {
+            return
+        }
+
+        if latest.appearance == eval.activeTarget {
+            appearanceManualOverride = nil
+            persistAppearanceSchedule()
+            scheduleNextAppearanceTransition(using: eval)
+            return
+        }
+
+        // Preserve appearanceManualOverride until the restore write is confirmed so a failed
+        // or timed-out restore keeps the override status and retry entry intact.
+        enqueueAppearanceWrite(
+            target: eval.activeTarget,
+            source: .scheduleRestore(scheduleVersion: appearanceScheduleConfigVersion)
+        )
+    }
+
+    func resumePausedAppearanceSchedule() {
+        guard !isShutDown, !isSavingAppearanceSchedule, appearanceSchedule.isEnabled, appearanceSchedulePauseReason != nil else {
+            return
+        }
+        let latest = appearanceControl.readSnapshot()
+        if latest.appearance != nil, !isSwitchingAppearance {
+            currentAppearance = latest.appearance
+        }
+        appearancePolicy = latest.policy
+
+        switch latest.policy {
+        case .automatic:
+            recordAppearanceControlError(.policyAutomatic)
+            return
+        case .unknown:
+            recordAppearanceControlError(.policyUnknown)
+            return
+        case .fixed:
+            break
+        }
+
+        appearanceSaveGeneration &+= 1
+        let saveGen = appearanceSaveGeneration
+        appearanceCancelState.updateSaveGeneration(saveGen)
+        appearanceRevision &+= 1
+        isSavingAppearanceSchedule = true
+        isRequestingAppearancePermission = true
+        recordAppearanceError(nil)
+
+        let service = appearanceControl
+        let cancelState = appearanceCancelState
+        let config = appearanceSchedule
+        let nowFn = nowProvider
+        let calFn = calendarProvider
+
+        Task { [weak self] in
+            let resumeOutcome: (
+                permError: AppearanceControlError?,
+                applyError: AppearanceControlError?,
+                didWriteTarget: SystemAppearance?,
+                snapshot: SystemAppearanceSnapshot
+            ) = await Task.detached(priority: .userInitiated) {
+                if cancelState.isSaveCancelled(generation: saveGen) {
+                    return (nil, nil, nil, service.readSnapshot())
+                }
+                if let permError = service.ensureAutomationPermission(promptIfNeeded: true) {
+                    return (permError, nil, nil, service.readSnapshot())
+                }
+                if cancelState.isSaveCancelled(generation: saveGen) {
+                    return (nil, nil, nil, service.readSnapshot())
+                }
+
+                var snap = service.readSnapshot()
+                guard snap.policy == .fixed else {
+                    return (nil, snap.policy == .automatic ? .policyAutomatic : .policyUnknown, nil, snap)
+                }
+
+                var lastWrittenTarget: SystemAppearance?
+                for _ in 0..<2 {
+                    if cancelState.isSaveCancelled(generation: saveGen) {
+                        return (nil, nil, nil, snap)
+                    }
+                    guard let eval = AppearanceScheduleEngine.evaluate(
+                        config: config,
+                        at: nowFn(),
+                        calendar: calFn(),
+                        override: nil
+                    ) else {
+                        break
+                    }
+                    if snap.appearance == eval.activeTarget {
+                        break
+                    }
+                    let err = service.setAppearance(
+                        eval.activeTarget,
+                        mode: .userInteractiveFixedPolicyOnly,
+                        isCancelled: { cancelState.isSaveCancelled(generation: saveGen) }
+                    )
+                    if cancelState.isSaveCancelled(generation: saveGen) {
+                        return (nil, nil, nil, service.readSnapshot())
+                    }
+                    snap = service.readSnapshot()
+                    if let err {
+                        return (nil, err, nil, snap)
+                    }
+                    lastWrittenTarget = eval.activeTarget
+                    guard snap.policy == .fixed else {
+                        return (nil, snap.policy == .automatic ? .policyAutomatic : .policyUnknown, nil, snap)
+                    }
+                }
+                return (nil, nil, lastWrittenTarget, snap)
+            }.value
+
+            guard let self else { return }
+            guard !self.isShutDown, self.appearanceSaveGeneration == saveGen else {
+                self.isSavingAppearanceSchedule = false
+                self.isRequestingAppearancePermission = false
+                return
+            }
+
+            let finalSnapshot = resumeOutcome.snapshot
+            self.isSavingAppearanceSchedule = false
+            self.isRequestingAppearancePermission = false
+            self.appearanceRevision &+= 1
+            self.currentAppearance = finalSnapshot.appearance
+            self.appearancePolicy = finalSnapshot.policy
+
+            if let permError = resumeOutcome.permError {
+                if permError == .permissionDenied {
+                    self.pauseAppearanceSchedule(.permissionDenied)
+                }
+                self.recordAppearanceControlError(permError)
+                return
+            }
+
+            if let applyError = resumeOutcome.applyError {
+                if applyError == .permissionDenied {
+                    self.pauseAppearanceSchedule(.permissionDenied)
+                } else if applyError == .policyAutomatic || finalSnapshot.policy == .automatic {
+                    self.pauseAppearanceSchedule(.automaticPolicy)
+                } else if applyError == .policyUnknown || finalSnapshot.policy == .unknown {
+                    self.pauseAppearanceSchedule(.unknownPolicy)
+                }
+                self.recordAppearanceControlError(applyError)
+                return
+            }
+
+            if let written = resumeOutcome.didWriteTarget {
+                self.selfWriteSuppression = (target: written, untilUptime: CACurrentMediaTime() + 1.5)
+            }
+
+            self.invalidateScheduledAppearanceOperations()
+            self.appearanceSchedulePauseReason = nil
+            self.appearanceManualOverride = nil
+            self.appearanceScheduleRevision = AppearanceSchedulePersistence.nextRevision(after: self.appearanceScheduleRevision)
+            self.persistAppearanceSchedule()
+            // Re-evaluate against the CURRENT clock so any boundary crossed at the handoff is caught up.
+            self.reconcileAppearanceSchedule(reason: .scheduleResumed)
+        }
+    }
+
+    func handleAppearanceObservationEvent(_ event: AppearanceObservationEvent) {
+        guard !isShutDown else { return }
+        switch event {
+        case .appearanceChanged:
+            guard !isSwitchingAppearance, !isSavingAppearanceSchedule else { return }
+            appearanceRevision &+= 1
+            let snapshot = appearanceControl.readSnapshot()
+            reconcileObservedAppearanceSnapshot(snapshot, treatChangeAsExternal: true)
+        case .systemWake:
+            reconcileAppearanceSchedule(reason: .systemWake)
+        case .clockOrTimeZoneChanged:
+            reconcileAppearanceSchedule(reason: .clockOrTimeZoneChanged)
+        case .calendarDayChanged:
+            reconcileAppearanceSchedule(reason: .calendarDayChanged)
+        }
+    }
+
+    func reconcileAppearanceSchedule(reason: AppearanceReconcileReason) {
+        guard !isShutDown else { return }
+        appearanceRevision &+= 1
+        appearanceClockTick &+= 1
+        let now = nowProvider()
+
+        let snapshot = appearanceControl.readSnapshot()
+        if !isSwitchingAppearance && !isSavingAppearanceSchedule {
+            if currentAppearance != snapshot.appearance {
+                currentAppearance = snapshot.appearance
+            }
+        }
+        if appearancePolicy != snapshot.policy {
+            appearancePolicy = snapshot.policy
+        }
+        if let pendingTarget = pendingAutomaticSwitchTarget,
+           snapshot.policy != .automatic || snapshot.appearance == pendingTarget {
+            pendingAutomaticSwitchTarget = nil
+        }
+
+        guard appearanceSchedule.isEnabled else { return }
+        guard appearanceSchedulePauseReason == nil else {
+            // Stay paused until the user resolves the issue and explicitly resumes.
+            appearanceTimerScheduler.cancel()
+            return
+        }
+
+        switch snapshot.policy {
+        case .automatic:
+            pauseAppearanceSchedule(.automaticPolicy)
+            recordAppearanceControlError(.policyAutomatic)
+            return
+        case .unknown:
+            pauseAppearanceSchedule(.unknownPolicy)
+            recordAppearanceControlError(.policyUnknown)
+            return
+        case .fixed:
+            break
+        }
+
+        guard let eval = AppearanceScheduleEngine.evaluate(
+            config: appearanceSchedule,
+            at: now,
+            calendar: calendarProvider(),
+            override: appearanceManualOverride
+        ) else {
+            return
+        }
+
+        if appearanceManualOverride != eval.effectiveOverride {
+            appearanceManualOverride = eval.effectiveOverride
+            persistAppearanceSchedule()
+        }
+
+        scheduleNextAppearanceTransition(using: eval)
+
+        // Cancel stale queued/in-flight scheduled writes whose target no longer matches the new clock/timezone.
+        if let pending = pendingAppearanceIntent,
+           pending.source.isScheduledAction,
+           (pending.target != eval.effectiveTarget || snapshot.appearance == eval.effectiveTarget) {
+            pendingAppearanceIntent = nil
+            if activeAppearanceIntentSource?.isManual != true && pendingAppearanceTarget != nil {
+                pendingAppearanceTarget = nil
+            }
+        }
+        if activeAppearanceIntentSource?.isScheduledAction == true,
+           (activeAppearanceIntentTarget != eval.effectiveTarget || snapshot.appearance == eval.effectiveTarget) {
+            appearanceScheduleConfigVersion &+= 1
+            appearanceCancelState.updateScheduleConfigVersion(appearanceScheduleConfigVersion)
+        }
+
+        // If a user-initiated write is already in flight or pending, latest manual intent wins.
+        if activeAppearanceIntentSource?.isManual == true || pendingAppearanceIntent?.source.isManual == true {
+            return
+        }
+
+        // Avoid queueing a duplicate scheduled write if an active/queued scheduled intent
+        // with the same target is still valid under the current schedule version.
+        let hasValidActiveScheduledWrite = isSwitchingAppearance
+            && activeAppearanceIntentTarget == eval.effectiveTarget
+            && (activeAppearanceIntentSource.map { isScheduledIntentStillValid($0) } ?? false)
+        let hasValidPendingScheduledWrite = pendingAppearanceIntent.map {
+            $0.target == eval.effectiveTarget && isScheduledIntentStillValid($0.source)
+        } ?? false
+        if hasValidActiveScheduledWrite || hasValidPendingScheduledWrite {
+            return
+        }
+
+        if snapshot.appearance != eval.effectiveTarget {
+            enqueueAppearanceWrite(
+                target: eval.effectiveTarget,
+                source: .scheduleTimer(scheduledFor: now, scheduleVersion: appearanceScheduleConfigVersion)
+            )
+        }
+    }
+
+    private func reconcileObservedAppearanceSnapshot(
+        _ snapshot: SystemAppearanceSnapshot,
+        treatChangeAsExternal: Bool
+    ) {
+        guard !isShutDown else { return }
+        guard !isSwitchingAppearance, !isSavingAppearanceSchedule else { return }
+
+        let previousAppearance = currentAppearance
+        if appearancePolicy != snapshot.policy {
+            appearancePolicy = snapshot.policy
+            appearanceRevision &+= 1
+        }
+        if currentAppearance != snapshot.appearance {
+            currentAppearance = snapshot.appearance
+            appearanceRevision &+= 1
+        }
+        if let pendingTarget = pendingAutomaticSwitchTarget,
+           snapshot.policy != .automatic || snapshot.appearance == pendingTarget {
+            pendingAutomaticSwitchTarget = nil
+        }
+
+        if isAppearanceScheduleRunning {
+            if snapshot.policy == .automatic {
+                pauseAppearanceSchedule(.automaticPolicy)
+                recordAppearanceControlError(.policyAutomatic)
+                return
+            }
+            if snapshot.policy == .unknown {
+                pauseAppearanceSchedule(.unknownPolicy)
+                recordAppearanceControlError(.policyUnknown)
+                return
+            }
+        }
+
+        guard treatChangeAsExternal,
+              !isBootstrappingAppearance,
+              let newAppearance = snapshot.appearance,
+              previousAppearance != nil,
+              newAppearance != previousAppearance else {
+            return
+        }
+
+        let uptime = CACurrentMediaTime()
+        if let suppression = selfWriteSuppression {
+            if suppression.target == newAppearance && uptime <= suppression.untilUptime {
+                selfWriteSuppression = nil
+                return
+            }
+            // Appearance explicitly changed away from our self-written target (or window expired),
+            // so clear the echo marker immediately and treat this and subsequent changes as genuine.
+            selfWriteSuppression = nil
+        }
+
+        // Genuine external user change (e.g. Control Center or System Settings).
+        if isAppearanceScheduleRunning && snapshot.policy == .fixed {
+            updateManualOverrideAfterUserSelection(newAppearance)
+        }
+    }
+
+    private func updateManualOverrideAfterUserSelection(_ chosenAppearance: SystemAppearance) {
+        guard isAppearanceScheduleRunning else { return }
+        let now = nowProvider()
+        let cal = calendarProvider()
+        guard let eval = AppearanceScheduleEngine.evaluate(
+            config: appearanceSchedule,
+            at: now,
+            calendar: cal,
+            override: nil
+        ) else {
+            return
+        }
+
+        if chosenAppearance != eval.activeTarget {
+            appearanceManualOverride = AppearanceManualOverride(
+                appearance: chosenAppearance,
+                expiresAt: eval.nextTransition.date
+            )
+        } else {
+            appearanceManualOverride = nil
+        }
+        persistAppearanceSchedule()
+        scheduleNextAppearanceTransition()
+    }
+
+    private func invalidateScheduledAppearanceOperations() {
+        appearanceScheduleGeneration &+= 1
+        appearanceScheduleConfigVersion &+= 1
+        appearanceCancelState.updateScheduleConfigVersion(appearanceScheduleConfigVersion)
+        appearanceTimerScheduler.cancel()
+        if pendingAppearanceIntent?.source.isScheduledAction == true {
+            pendingAppearanceIntent = nil
+            if activeAppearanceIntentSource?.isManual != true && pendingAppearanceTarget != nil {
+                pendingAppearanceTarget = nil
+            }
+        }
+    }
+
+    private func pauseAppearanceSchedule(_ reason: AppearanceSchedulePauseReason) {
+        invalidateScheduledAppearanceOperations()
+        if appearanceSchedulePauseReason != reason {
+            appearanceSchedulePauseReason = reason
+            // Expand once on entering paused state so the reason is visible, while still letting
+            // the user collapse/expand the drawer freely via toggleMainAppearanceScheduleExpanded().
+            isMainAppearanceScheduleExpanded = true
+            persistAppearanceSchedule()
+        }
+    }
+
+    private func persistAppearanceSchedule() {
+        AppearanceSchedulePersistence.save(
+            config: appearanceSchedule,
+            pauseReason: appearanceSchedulePauseReason,
+            override: appearanceManualOverride,
+            revision: appearanceScheduleRevision,
+            to: userDefaults
+        )
+    }
+
+    private func scheduleNextAppearanceTransition(using precomputed: AppearanceScheduleEvaluation? = nil) {
+        appearanceScheduleGeneration &+= 1
+        let generation = appearanceScheduleGeneration
+        appearanceTimerScheduler.cancel()
+
+        guard !isShutDown, isAppearanceScheduleRunning else { return }
+        guard let eval = precomputed ?? currentScheduleEvaluation else { return }
+
+        // If a manual override expires earlier than the local next transition (e.g. after a
+        // timezone shift), wake at the override's expiration instant so the local schedule resumes on time.
+        let wakeDate = eval.effectiveOverride?.expiresAt ?? eval.nextTransition.date
+
+        appearanceTimerScheduler.schedule(at: wakeDate) { [weak self] in
+            self?.handleScheduledAppearanceTimerFired(expectedDate: wakeDate, generation: generation)
+        }
+    }
+
+    private func handleScheduledAppearanceTimerFired(expectedDate: Date, generation: UInt64) {
+        guard !isShutDown, generation == appearanceScheduleGeneration, isAppearanceScheduleRunning else {
+            return
+        }
+
+        let now = nowProvider()
+        if now < expectedDate {
+            // Guard against early timer wakeups before the exact boundary.
+            scheduleNextAppearanceTransition()
+            return
+        }
+
+        let snapshot = appearanceControl.readSnapshot()
+        if !isSwitchingAppearance && !isSavingAppearanceSchedule {
+            currentAppearance = snapshot.appearance
+        }
+        appearancePolicy = snapshot.policy
+
+        switch snapshot.policy {
+        case .automatic:
+            pauseAppearanceSchedule(.automaticPolicy)
+            recordAppearanceControlError(.policyAutomatic)
+            return
+        case .unknown:
+            pauseAppearanceSchedule(.unknownPolicy)
+            recordAppearanceControlError(.policyUnknown)
+            return
+        case .fixed:
+            break
+        }
+
+        guard let eval = AppearanceScheduleEngine.evaluate(
+            config: appearanceSchedule,
+            at: now,
+            calendar: calendarProvider(),
+            override: appearanceManualOverride
+        ) else {
+            return
+        }
+
+        if appearanceManualOverride != eval.effectiveOverride {
+            appearanceManualOverride = eval.effectiveOverride
+            persistAppearanceSchedule()
+        }
+
+        // Schedule the next strictly future boundary before performing I/O so we never double-fire.
+        scheduleNextAppearanceTransition(using: eval)
+
+        // If a manual operation is running concurrently or queued, latest manual intent wins.
+        if activeAppearanceIntentSource?.isManual == true || pendingAppearanceIntent?.source.isManual == true {
+            return
+        }
+
+        if snapshot.appearance == eval.effectiveTarget {
+            return
+        }
+
+        enqueueAppearanceWrite(
+            target: eval.effectiveTarget,
+            source: .scheduleTimer(scheduledFor: expectedDate, scheduleVersion: appearanceScheduleConfigVersion)
+        )
+    }
+
+    private func startSwitchingAppearanceIndicator() {
+        switchingIndicatorTask?.cancel()
+        switchingIndicatorTask = nil
+        if !appearanceControl.usesDirectFastPath {
+            if !showSwitchingAppearanceIndicator {
+                showSwitchingAppearanceIndicator = true
+            }
+            return
+        }
+        // On direct SkyLight fast path, avoid 2ms "正在切换…" text flash, but still show it
+        // if a write falls back or takes >120ms.
+        switchingIndicatorTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, self.isSwitchingAppearance else { return }
+            if !self.showSwitchingAppearanceIndicator {
+                self.showSwitchingAppearanceIndicator = true
+            }
+            self.switchingIndicatorTask = nil
+        }
+    }
+
+    private func stopSwitchingAppearanceIndicator() {
+        switchingIndicatorTask?.cancel()
+        switchingIndicatorTask = nil
+        if showSwitchingAppearanceIndicator {
+            showSwitchingAppearanceIndicator = false
+        }
+    }
+
+    private func isScheduledIntentStillValid(_ source: AppearanceWriteSource) -> Bool {
+        guard let version = source.scheduleVersion else { return true }
+        return isAppearanceScheduleRunning && version == appearanceScheduleConfigVersion
+    }
+
+    private func enqueueAppearanceWrite(target: SystemAppearance, source: AppearanceWriteSource) {
+        guard !isShutDown else { return }
+
+        // Manual intent always takes precedence over a queued timer trigger.
+        if case .scheduleTimer = source, pendingAppearanceIntent?.source.isManual == true {
+            return
+        }
+        if source.isScheduledAction && !isScheduledIntentStillValid(source) {
+            return
+        }
+
+        appearanceRevision &+= 1
+        appearanceRequestID &+= 1
+        let reqID = appearanceRequestID
+        pendingAppearanceIntent = PendingAppearanceIntent(target: target, source: source, requestID: reqID)
+        if source.isManual || (source.isScheduledAction && { if case .scheduleRestore = source { return true }; return false }()) {
+            if pendingAppearanceTarget != target {
+                pendingAppearanceTarget = target
+            }
+            if appearanceError != nil {
+                recordAppearanceError(nil)
+            }
+        }
+
+        guard !isSwitchingAppearance else { return }
+        isSwitchingAppearance = true
+        startSwitchingAppearanceIndicator()
+        let service = appearanceControl
+        let cancelState = appearanceCancelState
+        let needsPermissionGuard = !service.usesDirectFastPath
+
+        Task { [weak self] in
+            guard let self else { return }
+            while !self.isShutDown, let intent = self.pendingAppearanceIntent {
+                self.pendingAppearanceIntent = nil
+
+                // Drop invalidated scheduled intents (e.g. schedule disabled/paused/re-saved before execution).
+                if intent.source.isScheduledAction && !self.isScheduledIntentStillValid(intent.source) {
+                    continue
+                }
+
+                // Re-verify schedule target against current clock before dispatching a queued timer write.
+                if case .scheduleTimer = intent.source {
+                    guard let liveEval = AppearanceScheduleEngine.evaluate(
+                        config: self.appearanceSchedule,
+                        at: self.nowProvider(),
+                        calendar: self.calendarProvider(),
+                        override: self.appearanceManualOverride
+                    ), liveEval.effectiveTarget == intent.target else {
+                        continue
+                    }
+                }
+
+                self.activeAppearanceIntentSource = intent.source
+                self.activeAppearanceIntentTarget = intent.target
+
+                let writeMode: AppearanceWriteMode
+                switch intent.source {
+                case .manual(let allowAutomaticOverride):
+                    writeMode = allowAutomaticOverride ? .userInteractive : .userInteractiveFixedPolicyOnly
+                    if self.pendingAppearanceTarget != intent.target {
+                        self.pendingAppearanceTarget = intent.target
+                    }
+                    if needsPermissionGuard && !self.isRequestingAppearancePermission {
+                        self.isRequestingAppearancePermission = true
+                    }
+                case .scheduleRestore:
+                    writeMode = .userInteractiveFixedPolicyOnly
+                    if self.pendingAppearanceTarget != intent.target {
+                        self.pendingAppearanceTarget = intent.target
+                    }
+                    if needsPermissionGuard && !self.isRequestingAppearancePermission {
+                        self.isRequestingAppearancePermission = true
+                    }
+                case .scheduleTimer:
+                    writeMode = .backgroundScheduled
+                }
+
+                let isCancelled: @Sendable () -> Bool
+                if let version = intent.source.scheduleVersion {
+                    isCancelled = { cancelState.isScheduledWriteCancelled(version: version) }
+                } else {
+                    isCancelled = { cancelState.isShutDown() }
+                }
+
+                let outcome: (error: AppearanceControlError?, observed: SystemAppearanceSnapshot, didWrite: Bool) = await Task.detached(priority: .userInitiated) {
+                    if isCancelled() {
+                        return (nil, service.readSnapshot(), false)
+                    }
+                    let preSnap = service.readSnapshot()
+                    if writeMode.requiresFixedPolicy {
+                        switch preSnap.policy {
+                        case .automatic:
+                            return (.policyAutomatic, preSnap, false)
+                        case .unknown:
+                            return (.policyUnknown, preSnap, false)
+                        case .fixed:
+                            if preSnap.appearance == intent.target {
+                                return (nil, preSnap, false)
+                            }
+                        }
+                    } else if preSnap.policy != .automatic, preSnap.appearance == intent.target {
+                        return (nil, preSnap, false)
+                    }
+                    let err = service.setAppearance(intent.target, mode: writeMode, isCancelled: isCancelled)
+                    let cancelledAfter = isCancelled()
+                    return (cancelledAfter ? nil : err, service.readSnapshot(), !cancelledAfter && err == nil)
+                }.value
+
+                if self.isRequestingAppearancePermission {
+                    self.isRequestingAppearancePermission = false
+                }
+                self.activeAppearanceIntentSource = nil
+                self.activeAppearanceIntentTarget = nil
+
+                guard !self.isShutDown else {
+                    self.pendingAppearanceIntent = nil
+                    if self.pendingAppearanceTarget != nil {
+                        self.pendingAppearanceTarget = nil
+                    }
+                    self.stopSwitchingAppearanceIndicator()
+                    self.isSwitchingAppearance = false
+                    return
+                }
+
+                self.appearanceRevision &+= 1
+                if self.currentAppearance != outcome.observed.appearance {
+                    self.currentAppearance = outcome.observed.appearance
+                }
+                if self.appearancePolicy != outcome.observed.policy {
+                    self.appearancePolicy = outcome.observed.policy
+                }
+
+                // If a scheduled write became stale while in flight (e.g. schedule was turned off),
+                // keep the observed state synced and skip post-write schedule side effects.
+                if intent.source.isScheduledAction && !self.isScheduledIntentStillValid(intent.source) {
+                    continue
+                }
+
+                // Drop stale results if a newer user intent arrived while this write was executing.
+                let hasNewerIntent = (self.pendingAppearanceIntent != nil)
+                    || (intent.requestID != self.appearanceRequestID)
+
+                if let error = outcome.error {
+                    if hasNewerIntent {
+                        continue
+                    }
+                    if self.pendingAppearanceTarget != nil {
+                        self.pendingAppearanceTarget = nil
+                    }
+                    self.stopSwitchingAppearanceIndicator()
+                    self.isSwitchingAppearance = false
+
+                    // Unconfirmed manual click whose system switched into Automatic before write:
+                    // return cleanly to the confirmation prompt without overriding Automatic.
+                    if case .manual(let allowAutomaticOverride) = intent.source,
+                       !allowAutomaticOverride,
+                       error == .policyAutomatic {
+                        if self.isAppearanceScheduleRunning {
+                            self.pauseAppearanceSchedule(.automaticPolicy)
+                        }
+                        self.pendingAutomaticSwitchTarget = intent.target
+                        return
+                    }
+
+                    if intent.source.isScheduledAction {
+                        switch error {
+                        case .permissionDenied:
+                            self.pauseAppearanceSchedule(.permissionDenied)
+                        case .policyAutomatic:
+                            self.pauseAppearanceSchedule(.automaticPolicy)
+                        case .policyUnknown:
+                            self.pauseAppearanceSchedule(.unknownPolicy)
+                        default:
+                            if outcome.observed.policy == .automatic {
+                                self.pauseAppearanceSchedule(.automaticPolicy)
+                            } else if outcome.observed.policy == .unknown {
+                                self.pauseAppearanceSchedule(.unknownPolicy)
+                            }
+                        }
+                    } else if self.isAppearanceScheduleRunning {
+                        if error == .permissionDenied {
+                            self.pauseAppearanceSchedule(.permissionDenied)
+                        } else if outcome.observed.policy == .automatic {
+                            self.pauseAppearanceSchedule(.automaticPolicy)
+                        } else if outcome.observed.policy == .unknown {
+                            self.pauseAppearanceSchedule(.unknownPolicy)
+                        }
+                    }
+
+                    self.recordAppearanceControlError(error)
+                    return
+                }
+
+                // Write succeeded. Suppress the delayed OS theme-change echo from our own write.
+                if outcome.didWrite {
+                    self.selfWriteSuppression = (target: intent.target, untilUptime: CACurrentMediaTime() + 1.5)
+                }
+
+                if !hasNewerIntent {
+                    if self.appearanceError != nil {
+                        self.recordAppearanceError(nil)
+                    }
+                    switch intent.source {
+                    case .manual:
+                        if self.isAppearanceScheduleRunning {
+                            if outcome.observed.policy == .fixed {
+                                self.updateManualOverrideAfterUserSelection(intent.target)
+                            } else if outcome.observed.policy == .automatic {
+                                self.pauseAppearanceSchedule(.automaticPolicy)
+                            } else if outcome.observed.policy == .unknown {
+                                self.pauseAppearanceSchedule(.unknownPolicy)
+                            }
+                        }
+                    case .scheduleRestore:
+                        if self.appearanceManualOverride != nil {
+                            self.appearanceManualOverride = nil
+                            self.persistAppearanceSchedule()
+                        }
+                        self.reconcileAppearanceSchedule(reason: .scheduleRestored)
+                    case .scheduleTimer:
+                        break
+                    }
+                }
+            }
+
+            if self.pendingAppearanceTarget != nil {
+                self.pendingAppearanceTarget = nil
+            }
+            self.stopSwitchingAppearanceIndicator()
+            if self.isSwitchingAppearance {
+                self.isSwitchingAppearance = false
+            }
+            self.activeAppearanceIntentSource = nil
+            self.activeAppearanceIntentTarget = nil
         }
     }
 }
