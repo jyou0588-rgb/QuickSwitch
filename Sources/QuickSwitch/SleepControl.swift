@@ -193,7 +193,7 @@ final class KeepAwakeController: KeepAwakeControlling, @unchecked Sendable {
         let result = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "QuickSwitch 保持屏幕唤醒" as CFString,
+            "YuBox 保持屏幕唤醒" as CFString,
             &id
         )
         guard result == kIOReturnSuccess else { return false }

@@ -215,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let button = item.button {
             button.image = MenuBarArtwork.icon(sleepDisabled: model.sleepDisabled == true, keepAwake: model.keepAwakeEnabled)
             button.imagePosition = .imageOnly
+            button.setAccessibilityLabel("YuBox")
             button.sendAction(on: [.leftMouseDown])
             button.action = #selector(togglePanel(_:))
             button.target = self
@@ -228,8 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, let button = self.statusItem?.button else { return }
                 button.image = MenuBarArtwork.icon(sleepDisabled: sleepDisabled == true, keepAwake: keepAwake)
                 button.toolTip = sleepDisabled == true
-                    ? "QuickSwitch（系统睡眠已禁用）"
-                    : (keepAwake ? "QuickSwitch（保持亮屏中）" : "QuickSwitch")
+                    ? "YuBox（系统睡眠已禁用）"
+                    : (keepAwake ? "YuBox（保持亮屏中）" : "YuBox")
             }
             .store(in: &cancellables)
 
@@ -662,17 +663,53 @@ final class FloatingGlassPanel: NSPanel {
 enum MenuBarArtwork {
     static func icon(sleepDisabled: Bool, keepAwake: Bool) -> NSImage {
         if sleepDisabled {
-            let symbol = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "QuickSwitch（系统睡眠已禁用）")
+            let symbol = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "YuBox（系统睡眠已禁用）")
             symbol?.isTemplate = true
             return symbol ?? normalArtwork
         }
         return keepAwake ? badgedArtwork : normalArtwork
     }
 
-    static let normalArtwork: NSImage = makeArtwork(badged: false)
-    static let badgedArtwork: NSImage = makeArtwork(badged: true)
+    static let normalArtwork: NSImage = loadMenuBarTemplate() ?? makeFallbackArtwork(badged: false)
+    static let badgedArtwork: NSImage = makeBadgedMenuArtwork()
+    static let homeArtwork: NSImage = loadHomeArtwork() ?? normalArtwork
 
-    private static func makeArtwork(badged: Bool) -> NSImage {
+    private static func loadMenuBarTemplate() -> NSImage? {
+        guard let raw = Bundle.main.image(forResource: "YuBoxMenuTemplate"),
+              let copy = raw.copy() as? NSImage else {
+            return nil
+        }
+        copy.size = NSSize(width: 18, height: 18)
+        copy.isTemplate = true
+        return copy
+    }
+
+    private static func loadHomeArtwork() -> NSImage? {
+        guard let raw = Bundle.main.image(forResource: "YuBoxHome"),
+              let copy = raw.copy() as? NSImage else {
+            return nil
+        }
+        copy.size = NSSize(width: 28, height: 28)
+        copy.isTemplate = false
+        return copy
+    }
+
+    private static func makeBadgedMenuArtwork() -> NSImage {
+        guard let base = loadMenuBarTemplate() else {
+            return makeFallbackArtwork(badged: true)
+        }
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            base.draw(in: rect)
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 13.5, y: 13.5, width: 4.0, height: 4.0)).fill()
+            return true
+        }
+        image.size = NSSize(width: 18, height: 18)
+        image.isTemplate = true
+        return image
+    }
+
+    private static func makeFallbackArtwork(badged: Bool) -> NSImage {
         let image = NSImage(size: NSSize(width: 36, height: 36), flipped: false) { _ in
             NSColor.black.setStroke()
             NSColor.black.setFill()
@@ -692,7 +729,7 @@ enum MenuBarArtwork {
             }
             return true
         }
-        image.size = NSSize(width: 16, height: 16)
+        image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
         return image
     }
@@ -819,16 +856,17 @@ struct QuickSwitchPanel: View {
 
     private var headerRow: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Image(nsImage: MenuBarArtwork.normalArtwork)
+            HStack(spacing: 8) {
+                Image(nsImage: MenuBarArtwork.homeArtwork)
+                    .renderingMode(.original)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 17, height: 17)
+                    .scaledToFit()
                     .frame(width: 28, height: 28)
-                    .background(Circle().fill(Color.primary.opacity(0.08)))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.showingSettings ? "设置" : "QuickSwitch")
+                    Text(model.showingSettings ? "设置" : "YuBox")
                         .font(.system(size: 13.5, weight: .semibold))
                     Text(model.showingSettings ? "偏好、外观与显示" : headerSubtitle)
                         .font(.system(size: 11))
@@ -867,6 +905,7 @@ struct QuickSwitchPanel: View {
     private var headerSubtitle: String {
         if model.sleepDisabled == true { return "系统睡眠已禁用" }
         if model.keepAwakeEnabled { return "保持亮屏中" }
+        if model.inputSwitchPending { return "正在切换麦克风…" }
         if model.inputMutePending { return "正在确认麦克风状态…" }
         if model.inputMuted { return model.inputMuteUsesSoftwareGain ? "麦克风增益 0%" : "麦克风已静音" }
         return "桌面、电源与声音"
@@ -1241,7 +1280,7 @@ private struct GeneralSettingsCard: View {
                     symbol: "power",
                     tint: .green,
                     title: "开机自启动",
-                    detail: "登录系统时自动启动 QuickSwitch",
+                    detail: "登录系统时自动启动 YuBox",
                     isOn: model.launchAtLoginBinding,
                     isPending: false
                 )
@@ -1655,7 +1694,7 @@ private struct AppearanceScheduleEditorBody: View {
                 }
             }
 
-            Text("仅在 QuickSwitch 运行时执行")
+            Text("仅在 YuBox 运行时执行")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }

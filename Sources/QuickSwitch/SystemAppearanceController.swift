@@ -39,7 +39,7 @@ enum AppearanceControlError: Error, Equatable, Sendable {
     var message: String {
         switch self {
         case .permissionDenied:
-            return "未获准控制系统事件，请在系统设置中允许 QuickSwitch。"
+            return "未获准控制系统事件，请在系统设置中允许 YuBox。"
         case .timeout:
             return "切换系统外观超时，请稍后重试。"
         case .verificationFailed:
@@ -129,7 +129,7 @@ final class SystemAppearanceController: AppearanceControlling, @unchecked Sendab
     private static let systemEventsBundleID = "com.apple.systemevents"
     private static let appearanceThemeChangedNotification = Notification.Name("AppleInterfaceThemeChangedNotification")
 
-    private let queue = DispatchQueue(label: "com.quickswitch.appearance", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "com.yubox.appearance", qos: .userInteractive)
     private let lock = NSLock()
     private var cachedAppKitAppearance: SystemAppearance?
     private var hasLocalAppearanceOverride = false
