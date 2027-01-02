@@ -10,7 +10,7 @@ struct SoundControlCard: View {
 
             if model.showingOutputDevices && model.outputDevices.count > 1 {
                 outputDevicePickerList
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             systemVolumeSection
@@ -41,6 +41,7 @@ struct SoundControlCard: View {
         }
         .padding(14)
         .modifier(ClearLiquidGlassCardModifier(cornerRadius: 20, tintOpacity: model.glassTintOpacity))
+        .animation(QuickSwitchMotion.drawer, value: model.showingOutputDevices)
     }
 
     // MARK: - Header: Title + Output Device Pill + Mic Mute Pill
@@ -57,7 +58,7 @@ struct SoundControlCard: View {
                     canSwitch: model.outputDevices.count > 1,
                     isExpanded: model.showingOutputDevices
                 ) {
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    withAnimation(QuickSwitchMotion.drawer) {
                         model.showingOutputDevices.toggle()
                     }
                 }
@@ -104,7 +105,7 @@ struct SoundControlCard: View {
                             device: device,
                             isSelected: device.id == model.defaultOutputDeviceID
                         ) {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(QuickSwitchMotion.drawer) {
                                 model.selectOutputDevice(device)
                             }
                         }
@@ -256,9 +257,11 @@ private struct OutputDevicePillButton: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 112, alignment: .leading)
                 if canSwitch {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: "chevron.down")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .animation(QuickSwitchMotion.drawer, value: isExpanded)
                 }
             }
             .foregroundStyle(.primary.opacity(0.85))
@@ -273,7 +276,7 @@ private struct OutputDevicePillButton: View {
         .buttonStyle(PressScaleButtonStyle(scale: 0.96))
         .disabled(!canSwitch)
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(QuickSwitchMotion.hover) {
                 hover.isHovered = hovering
             }
         }
@@ -317,7 +320,7 @@ private struct MicMutePillButton: View {
         }
         .buttonStyle(PressScaleButtonStyle(scale: 0.94))
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(QuickSwitchMotion.hover) {
                 hover.isHovered = hovering
             }
         }
@@ -359,7 +362,7 @@ private struct OutputDeviceRowButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(QuickSwitchMotion.hover) {
                 hover.isHovered = hovering
             }
         }

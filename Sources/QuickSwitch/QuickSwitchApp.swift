@@ -2,6 +2,43 @@ import AppKit
 import Combine
 import SwiftUI
 
+enum QuickSwitchMotion {
+    // Critically-damped, tight native Control Center curves: instant response on frame 0
+    // with zero delayed rubbery overshoot or two-stage Liquid Glass bounce.
+    static let panelTransition: Animation = .spring(response: 0.22, dampingFraction: 0.96)
+    static let drawer: Animation = .spring(response: 0.22, dampingFraction: 0.95)
+    static let switchSpring: Animation = .spring(response: 0.22, dampingFraction: 0.84)
+    static let press: Animation = .spring(response: 0.14, dampingFraction: 0.82)
+    static let hover: Animation = .easeOut(duration: 0.09)
+    static var windowCurve: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.20, 0.90, 0.25, 1.0)
+    }
+}
+
+/// Pins QuickSwitchPanel to the exact top edge of NSHostingView whenever the transparent window
+/// canvas is taller than the content (eliminating competing NSWindow.animator().setFrame animations),
+/// while still reporting exact natural content height for sizeThatFits(in: .greatestFiniteMagnitude).
+struct TopAlignedLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let childSize = child.sizeThatFits(proposal)
+        if let proposedH = proposal.height, proposedH.isFinite, proposedH < 10000 {
+            return CGSize(width: childSize.width, height: max(childSize.height, proposedH))
+        }
+        return childSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        let childSize = child.sizeThatFits(ProposedViewSize(width: bounds.width, height: bounds.height))
+        child.place(
+            at: CGPoint(x: bounds.midX, y: bounds.minY),
+            anchor: .top,
+            proposal: ProposedViewSize(width: bounds.width, height: min(childSize.height, bounds.height))
+        )
+    }
+}
+
 @main
 struct QuickSwitchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -14,6 +51,13 @@ struct QuickSwitchApp: App {
 }
 
 // MARK: - Window-Level Droplet Switch Hit Registry
+
+private struct DisplayRowBounds: PreferenceKey {
+    static let defaultValue: [PanelItem: CGRect] = [:]
+    static func reduce(value: inout [PanelItem: CGRect], nextValue: () -> [PanelItem: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
 
 @MainActor
 final class SwitchHitRegistry: ObservableObject {
@@ -32,8 +76,63 @@ final class SwitchHitRegistry: ObservableObject {
     }
 
     private(set) var entries: [String: Entry] = [:]
+    private(set) var activeScopePrefix: String = "main."
+    var activeScopeProvider: (() -> String)?
+    var hiddenMainSwitchIDsProvider: (() -> Set<String>)?
+    weak var displayModel: QuickSwitchModel?
+    var displayRows: [PanelItem: CGRect] = [:]
+    func displayItem(at point: CGPoint) -> PanelItem? {
+        guard let model = displayModel, model.showingSettings, model.selectedSettingsTab == .display,
+              visibleBounds?.contains(point) != false else { return nil }
+        return displayRows.first { $0.value.contains(point) }?.key
+    }
+
     var visibleBounds: CGRect?
     var onEntryRemovedOrDisabled: ((String) -> Void)?
+
+    static func scopePrefix(showingSettings: Bool, selectedTab: SettingsTab) -> String {
+        if !showingSettings {
+            return "main."
+        }
+        return selectedTab == .general ? "settings." : "none."
+    }
+
+    static func hiddenMainSwitchIDs(from hiddenItems: Set<PanelItem>) -> Set<String> {
+        Set(hiddenItems.compactMap { item in
+            switch item {
+            case .desktopIcons: return "main.desktopIcons"
+            case .desktopWidgets: return "main.desktopWidgets"
+            case .dock: return "main.dock"
+            case .darkMode: return "main.darkMode"
+            case .keepAwake: return "main.keepAwake"
+            case .lidSleep: return "main.lidSleep"
+            case .soundControl: return nil
+            }
+        })
+    }
+
+    var effectiveScopePrefix: String {
+        activeScopeProvider?() ?? activeScopePrefix
+    }
+
+    func isIDActive(_ id: String) -> Bool {
+        let scope = effectiveScopePrefix
+        guard id.hasPrefix(scope) else { return false }
+        if scope == "main.", let hidden = hiddenMainSwitchIDsProvider?(), hidden.contains(id) {
+            return false
+        }
+        return true
+    }
+
+    var activeEntries: [String: Entry] {
+        entries.filter { isIDActive($0.key) }
+    }
+
+    func cancelInactiveInteractions() {
+        for id in entries.keys where !isIDActive(id) {
+            onEntryRemovedOrDisabled?(id)
+        }
+    }
 
     func upsert(_ entry: Entry) {
         let wasEnabled = entries[entry.id]?.isEnabled() ?? true
@@ -56,6 +155,7 @@ final class SwitchHitRegistry: ObservableObject {
             return nil
         }
         for entry in entries.values {
+            guard isIDActive(entry.id) else { continue }
             guard entry.frameInPanel.width > 0, entry.frameInPanel.height > 0 else { continue }
             if let clipBounds {
                 // Reject switches scrolled out of the visible viewport (or barely peeking by < 6pt).
@@ -79,7 +179,7 @@ final class SwitchHitRegistry: ObservableObject {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let model = QuickSwitchModel()
+    private let model = QuickSwitchModel(lidDisplaySystem: .live)
     private let switchRegistry = SwitchHitRegistry()
     private var statusItem: NSStatusItem?
     private var panel: FloatingGlassPanel?
@@ -90,7 +190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastResignCloseTime: TimeInterval = 0
     private var isOpeningPanel = false
     private var isClosingPanel = false
-    private var resizeScheduled = false
     private var openGeneration = 0
     private var cancellables = Set<AnyCancellable>()
 
@@ -125,7 +224,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func observeMenuBarState() {
         Publishers.CombineLatest(model.$sleepDisabled.removeDuplicates(), model.$keepAwakeEnabled.removeDuplicates())
-            .receive(on: RunLoop.main)
             .sink { [weak self] sleepDisabled, keepAwake in
                 guard let self, let button = self.statusItem?.button else { return }
                 button.image = MenuBarArtwork.icon(sleepDisabled: sleepDisabled == true, keepAwake: keepAwake)
@@ -135,54 +233,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest4(
+        Publishers.CombineLatest3(
             model.$showingSettings.removeDuplicates(),
             model.$selectedSettingsTab.removeDuplicates(),
-            model.$keepAwakeEnabled.removeDuplicates(),
             model.$hiddenItems.removeDuplicates()
         )
         .dropFirst()
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _, _ in
-            self?.schedulePanelResize(animated: true)
-        }
-        .store(in: &cancellables)
-
-        Publishers.CombineLatest4(
-            model.$sleepError.removeDuplicates(),
-            model.$featureError.removeDuplicates(),
-            model.$loginItemError.removeDuplicates(),
-            model.$launchAtLoginRequiresApproval.removeDuplicates()
-        )
-        .dropFirst()
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _, _ in
-            self?.schedulePanelResize(animated: true)
-        }
-        .store(in: &cancellables)
-
-        Publishers.CombineLatest3(
-            model.$hasSleepRule.removeDuplicates(),
-            model.$sleepDisabled.removeDuplicates(),
-            model.$changingSleep.removeDuplicates()
-        )
-        .dropFirst()
-        .receive(on: RunLoop.main)
         .sink { [weak self] _, _, _ in
-            self?.schedulePanelResize(animated: true)
-        }
-        .store(in: &cancellables)
-
-        Publishers.CombineLatest4(
-            model.$audioAppRows.map(\.count).removeDuplicates(),
-            model.$showingOutputDevices.removeDuplicates(),
-            model.$audioError.removeDuplicates(),
-            model.$outputDevices.map(\.count).removeDuplicates()
-        )
-        .dropFirst()
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _, _ in
-            self?.schedulePanelResize(animated: true)
+            self?.switchRegistry.cancelInactiveInteractions()
         }
         .store(in: &cancellables)
     }
@@ -191,10 +249,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model: QuickSwitchModel,
         switchRegistry: SwitchHitRegistry
     ) -> (controller: NSHostingController<AnyView>, container: NSView) {
+        switchRegistry.displayModel = model
+        switchRegistry.activeScopeProvider = { [weak model] in
+            guard let model else { return "none." }
+            return SwitchHitRegistry.scopePrefix(
+                showingSettings: model.showingSettings,
+                selectedTab: model.selectedSettingsTab
+            )
+        }
+        switchRegistry.hiddenMainSwitchIDsProvider = { [weak model] in
+            guard let model else { return [] }
+            return SwitchHitRegistry.hiddenMainSwitchIDs(from: model.hiddenItems)
+        }
         let rootView = AnyView(
-            QuickSwitchPanel()
-                .environmentObject(model)
-                .environmentObject(switchRegistry)
+            TopAlignedLayout {
+                QuickSwitchPanel()
+            }
+            .environmentObject(model)
+            .environmentObject(switchRegistry)
         )
         let controller = NSHostingController(rootView: rootView)
         // Disable SwiftUI's automatic NSWindow resizing and wrap the hosting view inside an
@@ -238,6 +310,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isMovable = false
         panel.hidesOnDeactivate = false
         panel.contentView = host.container
+        panel.contentHeightProvider = { [weak self] in
+            guard let self, let hostingController = self.hostingController, let panel = self.panel else {
+                return 0
+            }
+            let fitting = hostingController.sizeThatFits(
+                in: CGSize(width: 332, height: CGFloat.greatestFiniteMagnitude)
+            )
+            return min(max(fitting.height, 120), panel.frame.height)
+        }
+        panel.onOutsideContentClick = { [weak self] in
+            guard let self,
+                  !self.isOpeningPanel,
+                  !self.isClosingPanel,
+                  !self.model.changingSleep,
+                  !self.model.isRequestingAppearancePermission,
+                  self.panel?.isVisible == true else { return }
+            self.lastResignCloseTime = CACurrentMediaTime()
+            self.closePanel()
+        }
 
         self.hostingController = host.controller
         self.panel = panel
@@ -245,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         panel?.cancelActiveSwitchInteraction()
-        guard !isOpeningPanel, !isClosingPanel, !model.changingSleep else { return }
+        guard !isOpeningPanel, !isClosingPanel, !model.changingSleep, !model.isRequestingAppearancePermission else { return }
         if panel?.isVisible == true {
             lastResignCloseTime = CACurrentMediaTime()
             closePanel()
@@ -272,17 +363,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isClosingPanel = false
         isOpeningPanel = true
         model.onPanelOpen()
+        switchRegistry.cancelInactiveInteractions()
 
-        // Keep window hidden (alpha 0) until SwiftUI finishes laying out the post-reset state
-        // and the glass compositor warms up, eliminating any single-frame jump or flash.
+        // Position once at the full transparent canvas height (maxPanelHeight) anchored under the
+        // menu bar icon. Never calling panel.setFrame while open guarantees:
+        // 1) Zero mid-click window coordinate jumps that drop button/switch clicks
+        // 2) Zero ViewThatFits fixedSize <-> ScrollView flapping (zero delayed Q-bounce)
+        // 3) Clicks in the invisible area below visible content dismiss cleanly via onOutsideContentClick.
         panel.alphaValue = 0
-        updatePanelFrame(animated: false)
+        positionPanelForOpen()
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.openGeneration == generation, let panel = self.panel, panel.isVisible else { return }
-            self.updatePanelFrame(animated: false)
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.15
                 ctx.timingFunction = Self.smoothEaseOut
@@ -342,30 +436,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshTask = nil
     }
 
-    private func schedulePanelResize(animated: Bool) {
-        guard !isOpeningPanel, !isClosingPanel, let panel, panel.isVisible else { return }
-        guard !resizeScheduled else { return }
-        resizeScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.resizeScheduled = false
-            guard !self.isClosingPanel, self.panel?.isVisible == true else { return }
-            self.updatePanelFrame(animated: animated)
-        }
-    }
-
-    private func updatePanelFrame(animated: Bool) {
-        guard let panel, let hostingController, let button = statusItem?.button, let buttonWindow = button.window else { return }
-        let fitting = hostingController.sizeThatFits(in: CGSize(width: 332, height: CGFloat.greatestFiniteMagnitude))
-        let width = max(fitting.width, 332)
+    /// Positions the borderless transparent canvas once when opening, pinned directly beneath
+    /// the menu bar status icon with full available vertical room up to maxPanelHeight.
+    private func positionPanelForOpen() {
+        guard let panel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+        let width: CGFloat = 332
         let buttonFrameInWindow = button.convert(button.bounds, to: nil)
         let buttonFrameOnScreen = buttonWindow.convertToScreen(buttonFrameInWindow)
         let screen = buttonWindow.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let margin: CGFloat = 10
-        let maxPanelHeight = max(360, visibleFrame.height - margin * 2 - 20)
-        let height = min(max(fitting.height, 120), maxPanelHeight)
+        let maxPanelHeight = round(max(360, visibleFrame.height - margin * 2 - 20))
+        let anchorTopY = round(buttonFrameOnScreen.minY - 6)
+        let y = round(max(visibleFrame.minY + margin, anchorTopY - maxPanelHeight))
+        let height = round(max(360, anchorTopY - y))
 
         var x = buttonFrameOnScreen.midX - width / 2
         if x + width > visibleFrame.maxX - margin {
@@ -374,18 +459,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if x < visibleFrame.minX + margin {
             x = visibleFrame.minX + margin
         }
-        let y = max(visibleFrame.minY + margin, buttonFrameOnScreen.minY - height - 6)
-        let targetFrame = NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
-
-        guard panel.frame != targetFrame else { return }
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = Self.smoothEaseOut
-                ctx.allowsImplicitAnimation = true
-                panel.animator().setFrame(targetFrame, display: true)
-            }
-        } else {
+        let targetFrame = NSRect(x: round(x), y: y, width: width, height: height)
+        if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: true)
         }
     }
@@ -394,18 +469,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         removeEventMonitors()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isOpeningPanel, !self.isClosingPanel, !self.model.changingSleep, self.panel?.isVisible == true else { return }
+                guard let self, !self.isOpeningPanel, !self.isClosingPanel, !self.model.changingSleep, !self.model.isRequestingAppearancePermission, self.panel?.isVisible == true else { return }
                 self.lastResignCloseTime = CACurrentMediaTime()
                 self.closePanel()
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             if event.keyCode == 53 { // Escape
-                self?.closePanel()
+                if self?.model.changingSleep == false && self?.model.isRequestingAppearancePermission == false {
+                    self?.closePanel()
+                }
                 return nil
             }
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "q" {
-                if self?.model.changingSleep == false {
+                if self?.model.changingSleep == false && self?.model.isRequestingAppearancePermission == false {
                     NSApplication.shared.terminate(nil)
                 }
                 return nil
@@ -442,7 +519,10 @@ final class FloatingGlassPanel: NSPanel {
         }
     }
 
+    var contentHeightProvider: (() -> CGFloat)?
+    var onOutsideContentClick: (() -> Void)?
     private var activeSwitch: ActiveSwitchInteraction?
+    private var pressedDisplayRow: (item: PanelItem, visible: Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -459,6 +539,7 @@ final class FloatingGlassPanel: NSPanel {
     }
 
     func cancelActiveSwitchInteraction() {
+        pressedDisplayRow = nil
         guard let active = activeSwitch else { return }
         activeSwitch = nil
         switchRegistry?.entries[active.id]?.onCancel()
@@ -467,13 +548,24 @@ final class FloatingGlassPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            if activeSwitch != nil {
+            if activeSwitch != nil || pressedDisplayRow != nil {
                 cancelActiveSwitchInteraction()
             }
             let pt = panelPoint(from: event)
+            if let contentHeight = contentHeightProvider?(), pt.y > contentHeight + 6 {
+                onOutsideContentClick?()
+                return
+            }
             let viewport = contentView.map { CGRect(origin: .zero, size: $0.bounds.size) }
                 ?? CGRect(origin: .zero, size: frame.size)
             switchRegistry?.visibleBounds = viewport
+            // Glass containers can intercept clicks before they reach the checkbox.
+            // Use the current visible row bounds and consume the pair exactly once.
+            if let item = switchRegistry?.displayItem(at: pt), let model = switchRegistry?.displayModel {
+                if !isKeyWindow { makeKey() }
+                pressedDisplayRow = (item, model.isVisible(item))
+                return
+            }
             if let entry = switchRegistry?.hitTest(panelPoint: pt, visibleBounds: viewport) {
                 guard entry.isEnabled() else {
                     return
@@ -493,6 +585,7 @@ final class FloatingGlassPanel: NSPanel {
             }
 
         case .leftMouseDragged:
+            if pressedDisplayRow != nil { return }
             if var active = activeSwitch {
                 guard let entry = switchRegistry?.entries[active.id], entry.isEnabled() else {
                     cancelActiveSwitchInteraction()
@@ -508,6 +601,14 @@ final class FloatingGlassPanel: NSPanel {
             }
 
         case .leftMouseUp:
+            if let press = pressedDisplayRow {
+                pressedDisplayRow = nil
+                guard isVisible, let model = switchRegistry?.displayModel,
+                      switchRegistry?.displayItem(at: panelPoint(from: event)) == press.item,
+                      model.isVisible(press.item) == press.visible else { return }
+                model.setItemVisible(!press.visible, for: press.item)
+                return
+            }
             if let active = activeSwitch {
                 activeSwitch = nil
                 guard let entry = switchRegistry?.entries[active.id], entry.isEnabled(), isVisible else {
@@ -539,7 +640,15 @@ final class FloatingGlassPanel: NSPanel {
                 return
             }
 
-        case .rightMouseDown, .scrollWheel:
+        case .rightMouseDown:
+            cancelActiveSwitchInteraction()
+            let pt = panelPoint(from: event)
+            if let contentHeight = contentHeightProvider?(), pt.y > contentHeight + 6 {
+                onOutsideContentClick?()
+                return
+            }
+
+        case .scrollWheel:
             cancelActiveSwitchInteraction()
 
         default:
@@ -591,32 +700,46 @@ enum MenuBarArtwork {
 
 // MARK: - Apple HIG + Controllable Clear Liquid Glass Modular Panel
 
+@MainActor
+private final class PanelContentMetrics: ObservableObject {
+    @Published var contentHeight: CGFloat = 0
+}
+
 struct QuickSwitchPanel: View {
     @EnvironmentObject private var model: QuickSwitchModel
     @EnvironmentObject private var switchRegistry: SwitchHitRegistry
+    @StateObject private var contentMetrics = PanelContentMetrics()
 
     private var versionDisplayText: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6"
-        if short.localizedCaseInsensitiveContains("beta") {
-            return "v\(short)"
-        }
-        if Bundle.main.bundleIdentifier?.hasSuffix(".beta") == true {
-            return "v\(short) · 构建 \(build)"
-        }
-        return "v\(short)"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        return "v\(short) · 构建 \(build)"
     }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            panelContent.fixedSize(horizontal: false, vertical: true)
-            ScrollView(.vertical, showsIndicators: true) {
-                panelContent
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        ScrollView(.vertical, showsIndicators: true) {
+            panelContent
+                .background(
+                    GeometryReader { proxy in
+                        let measuredHeight = ceil(proxy.size.height)
+                        Color.clear
+                            .onAppear {
+                                if measuredHeight > 0, abs(contentMetrics.contentHeight - measuredHeight) > 0.5 {
+                                    contentMetrics.contentHeight = measuredHeight
+                                }
+                            }
+                            .onChange(of: measuredHeight) { _, newHeight in
+                                if newHeight > 0, abs(contentMetrics.contentHeight - newHeight) > 0.5 {
+                                    contentMetrics.contentHeight = newHeight
+                                }
+                            }
+                    }
+                )
         }
+        .scrollBounceBehavior(.basedOnSize)
         .frame(width: 332)
+        .frame(maxHeight: contentMetrics.contentHeight > 0 ? contentMetrics.contentHeight : nil)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .background(
             GeometryReader { proxy in
                 let bounds = CGRect(origin: .zero, size: proxy.size)
@@ -628,6 +751,35 @@ struct QuickSwitchPanel: View {
             }
         )
         .coordinateSpace(name: SwitchHitRegistry.coordinateSpaceName)
+        .onPreferenceChange(DisplayRowBounds.self) { rows in
+            switchRegistry.displayRows = rows
+        }
+        .onAppear {
+            if switchRegistry.activeScopeProvider == nil {
+                let modelRef = model
+                switchRegistry.activeScopeProvider = { [weak modelRef] in
+                    guard let modelRef else { return "none." }
+                    return SwitchHitRegistry.scopePrefix(
+                        showingSettings: modelRef.showingSettings,
+                        selectedTab: modelRef.selectedSettingsTab
+                    )
+                }
+                switchRegistry.hiddenMainSwitchIDsProvider = { [weak modelRef] in
+                    guard let modelRef else { return [] }
+                    return SwitchHitRegistry.hiddenMainSwitchIDs(from: modelRef.hiddenItems)
+                }
+            }
+            switchRegistry.cancelInactiveInteractions()
+        }
+        .onChange(of: model.showingSettings) { _, _ in
+            switchRegistry.cancelInactiveInteractions()
+        }
+        .onChange(of: model.selectedSettingsTab) { _, _ in
+            switchRegistry.cancelInactiveInteractions()
+        }
+        .onChange(of: model.hiddenItems) { _, _ in
+            switchRegistry.cancelInactiveInteractions()
+        }
     }
 
     private var panelContent: some View {
@@ -635,9 +787,11 @@ struct QuickSwitchPanel: View {
             VStack(spacing: 10) {
                 headerRow
                 if model.showingSettings {
-                    settingsCards.transition(.opacity)
+                    settingsCards
+                        .transition(.opacity)
                 } else {
-                    mainCards.transition(.opacity)
+                    mainCards
+                        .transition(.opacity)
                 }
                 footerCard
             }
@@ -664,7 +818,7 @@ struct QuickSwitchPanel: View {
     // MARK: Header Floating Row
 
     private var headerRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             HStack(spacing: 10) {
                 Image(nsImage: MenuBarArtwork.normalArtwork)
                     .resizable()
@@ -694,10 +848,19 @@ struct QuickSwitchPanel: View {
                 helpText: model.showingSettings ? "返回主面板" : "打开设置",
                 tintOpacity: model.glassTintOpacity
             ) {
-                withAnimation(.easeOut(duration: 0.20)) {
-                    model.showingSettings.toggle()
+                let nextShowingSettings = !model.showingSettings
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    if model.showingSettings {
+                        model.cancelAppearanceScheduleDraft()
+                    }
+                    model.showingSettings = nextShowingSettings
                 }
+                switchRegistry.cancelInactiveInteractions()
             }
+            .frame(width: 46, height: 46)
+            .fixedSize()
         }
     }
 
@@ -751,10 +914,71 @@ struct QuickSwitchPanel: View {
                             isPending: false
                         )
                     }
+                    if model.isVisible(.darkMode) {
+                        ControlFeatureRow(
+                            switchID: "main.darkMode",
+                            symbol: model.darkModeIconSymbol,
+                            tint: .indigo,
+                            title: "深色模式",
+                            detail: model.darkModeSubtitle,
+                            accessibilityDetail: model.darkModeAccessibilityDetail,
+                            isOn: model.darkModeBinding,
+                            isPending: model.isDarkModeControlDisabled
+                        )
+
+                        if model.pendingAutomaticSwitchTarget != nil {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("切换可能关闭 macOS 的自动外观")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                HStack(spacing: 8) {
+                                    Button("取消") {
+                                        withAnimation(QuickSwitchMotion.drawer) {
+                                            model.cancelManualAppearanceSwitchFromAutomatic()
+                                        }
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+
+                                    Button("打开系统外观设置") {
+                                        withAnimation(QuickSwitchMotion.drawer) {
+                                            model.cancelManualAppearanceSwitchFromAutomatic()
+                                        }
+                                        model.openAppearanceSettings()
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+
+                                    Spacer(minLength: 4)
+
+                                    Button("仍要切换") {
+                                        withAnimation(QuickSwitchMotion.drawer) {
+                                            model.confirmManualAppearanceSwitchFromAutomatic()
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color.primary.opacity(0.06))
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        MainAppearanceScheduleSection()
+                    }
                 }
             }
             .padding(14)
             .modifier(ClearLiquidGlassCardModifier(cornerRadius: 20, tintOpacity: model.glassTintOpacity))
+            .animation(QuickSwitchMotion.drawer, value: model.isMainScheduleDrawerVisible)
+            .animation(QuickSwitchMotion.drawer, value: model.pendingAutomaticSwitchTarget)
+            .animation(QuickSwitchMotion.drawer, value: model.appearanceManualOverride != nil)
+            .animation(QuickSwitchMotion.drawer, value: model.appearanceScheduleRecentlyDisabled)
         }
 
         if model.hasVisiblePowerSection {
@@ -785,7 +1009,7 @@ struct QuickSwitchPanel: View {
                             .pickerStyle(.segmented)
                             .labelsHidden()
                             .controlSize(.small)
-                            .transition(.opacity)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                     }
 
@@ -800,6 +1024,14 @@ struct QuickSwitchPanel: View {
                             isPending: model.changingSleep || model.sleepDisabled == nil
                         )
 
+                        if model.sleepDisabled == true {
+                            LidAutoDisplaySleepRow(
+                                isOn: model.lidAutoDisplaySleepBinding,
+                                disabled: model.changingSleep
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
                         if let error = model.sleepError {
                             ErrorBanner(
                                 message: error.message,
@@ -813,10 +1045,54 @@ struct QuickSwitchPanel: View {
             }
             .padding(14)
             .modifier(ClearLiquidGlassCardModifier(cornerRadius: 20, tintOpacity: model.glassTintOpacity))
+            .animation(QuickSwitchMotion.drawer, value: model.keepAwakeEnabled)
+            .animation(QuickSwitchMotion.drawer, value: model.sleepDisabled)
         }
 
         if model.hasVisibleSoundSection {
             SoundControlCard()
+        }
+
+        let duplicateMainPauseError = model.isVisible(.darkMode)
+            && model.isAppearanceSchedulePaused
+            && model.appearanceError?.message == model.appearanceSchedulePauseReason?.detailMessage
+        if let error = model.appearanceError, !duplicateMainPauseError {
+            VStack(alignment: .leading, spacing: 6) {
+                ErrorBanner(
+                    message: error.message,
+                    isWarning: error.isWarning,
+                    onDismiss: { model.dismissAppearanceError() }
+                )
+                HStack(spacing: 10) {
+                    if error.needsAutomationPermission {
+                        Button("前往隐私与安全性 → 自动化") {
+                            model.openAutomationSettings()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    if error.needsAppearanceSettings {
+                        Button("打开系统外观设置") {
+                            model.openAppearanceSettings()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    if model.isAppearanceSchedulePaused && !model.isVisible(.darkMode) {
+                        Spacer(minLength: 4)
+                        Button("恢复定时") {
+                            model.resumePausedAppearanceSchedule()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(model.isSavingAppearanceSchedule)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(ClearLiquidGlassCardModifier(cornerRadius: 16, tintOpacity: model.glassTintOpacity))
+            .transition(.opacity)
         }
 
         if let error = model.featureError {
@@ -848,9 +1124,12 @@ struct QuickSwitchPanel: View {
             Picker("设置分组", selection: Binding(
                 get: { model.selectedSettingsTab },
                 set: { newTab in
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
                         model.selectedSettingsTab = newTab
                     }
+                    switchRegistry.cancelInactiveInteractions()
                 }
             )) {
                 ForEach(SettingsTab.allCases) { tab in
@@ -896,7 +1175,7 @@ struct QuickSwitchPanel: View {
                     .font(.system(size: 12))
                     .disabled(model.hiddenItems.isEmpty)
                 case .appearance:
-                    Button("恢复默认") {
+                    Button("重置玻璃透明度") {
                         withAnimation(.easeOut(duration: 0.16)) {
                             model.resetGlassOpacity()
                         }
@@ -913,9 +1192,13 @@ struct QuickSwitchPanel: View {
                 Spacer()
 
                 Button("完成") {
-                    withAnimation(.easeOut(duration: 0.20)) {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        model.cancelAppearanceScheduleDraft()
                         model.showingSettings = false
                     }
+                    switchRegistry.cancelInactiveInteractions()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -1052,16 +1335,343 @@ private struct GeneralSettingsCard: View {
     }
 }
 
+private struct MainAppearanceScheduleSection: View {
+    @EnvironmentObject private var model: QuickSwitchModel
+    @StateObject private var hover = HoverState()
+
+    private var compactBadgeText: String {
+        if model.isAppearanceSchedulePaused {
+            return "已暂停"
+        }
+        if model.isEditingAppearanceScheduleDraft && !model.appearanceSchedule.isEnabled {
+            return "设置时间"
+        }
+        if model.appearanceSchedule.isEnabled {
+            return model.appearanceScheduleCompactRangeText
+        }
+        return "未开启"
+    }
+
+    private var iconColor: Color {
+        if model.isAppearanceSchedulePaused { return .orange }
+        if model.showAppearanceScheduleEditor { return .indigo }
+        return .secondary
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(QuickSwitchMotion.drawer) {
+                        model.toggleMainAppearanceScheduleExpanded()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: model.showAppearanceScheduleEditor ? "clock.fill" : "clock")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(iconColor)
+                            .frame(width: 14)
+
+                        Text("定时切换")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+
+                        Text(compactBadgeText)
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(model.isAppearanceSchedulePaused ? Color.orange : Color.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 2)
+
+                        if model.appearanceSchedule.isEnabled {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(model.isMainScheduleDrawerVisible ? 180 : 0))
+                                .animation(QuickSwitchMotion.drawer, value: model.isMainScheduleDrawerVisible)
+                        }
+                    }
+                    .padding(.leading, 10)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isSavingAppearanceSchedule)
+                .onHover { hovering in
+                    withAnimation(QuickSwitchMotion.hover) {
+                        hover.isHovered = hovering
+                    }
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { model.showAppearanceScheduleEditor },
+                    set: { newValue in
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.setAppearanceScheduleToggle(newValue)
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .disabled(model.isSavingAppearanceSchedule)
+                .padding(.trailing, 10)
+                .padding(.vertical, 6)
+            }
+
+            if model.isMainScheduleDrawerVisible {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider()
+                        .opacity(0.45)
+
+                    AppearanceScheduleEditorBody(compact: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 9)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if model.isAppearanceSchedulePaused, let pauseReason = model.appearanceSchedulePauseReason {
+                HStack(spacing: 6) {
+                    Text(pauseReason.shortStatus)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 4)
+                    Button("恢复定时") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.resumePausedAppearanceSchedule()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .disabled(model.isSavingAppearanceSchedule)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 7)
+                .transition(.opacity)
+            } else if model.isAppearanceScheduleRunning && model.appearanceManualOverride != nil {
+                HStack(spacing: 6) {
+                    Text("已临时覆盖定时计划")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("立即恢复计划") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.restoreAppearanceScheduleNow()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .disabled(model.isSwitchingAppearance || model.isSavingAppearanceSchedule)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 7)
+                .transition(.opacity)
+            } else if model.appearanceScheduleRecentlyDisabled {
+                HStack {
+                    Button("前往系统设置 → 外观") {
+                        model.openAppearanceSettings()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5))
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 7)
+                .transition(.opacity)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(hover.isHovered && !model.isMainScheduleDrawerVisible ? 0.08 : 0.05))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .animation(QuickSwitchMotion.drawer, value: model.isMainScheduleDrawerVisible)
+    }
+}
+
+private struct AppearanceScheduleEditorBody: View {
+    @EnvironmentObject private var model: QuickSwitchModel
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("切换为浅色", systemImage: "sun.max.fill")
+                    .font(.system(size: compact ? 11.5 : 12.5))
+                    .foregroundStyle(.primary)
+                Spacer()
+                DatePicker(
+                    "切换为浅色",
+                    selection: model.draftLightTimeDateBinding,
+                    displayedComponents: .hourAndMinute
+                )
+                .labelsHidden()
+                .datePickerStyle(.stepperField)
+                .controlSize(.small)
+                .disabled(model.isSavingAppearanceSchedule)
+            }
+
+            HStack {
+                Label("切换为深色", systemImage: "moon.fill")
+                    .font(.system(size: compact ? 11.5 : 12.5))
+                    .foregroundStyle(.primary)
+                Spacer()
+                DatePicker(
+                    "切换为深色",
+                    selection: model.draftDarkTimeDateBinding,
+                    displayedComponents: .hourAndMinute
+                )
+                .labelsHidden()
+                .datePickerStyle(.stepperField)
+                .controlSize(.small)
+                .disabled(model.isSavingAppearanceSchedule)
+            }
+
+            if model.draftTimesConflict {
+                Text("请选择两个不同的时间")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+            }
+
+            if model.hasUnsavedAppearanceScheduleDraft {
+                if model.appearancePolicy == .automatic {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("系统已开启「自动」外观，请先在系统设置选择固定浅色或深色，返回后重新检查。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button("打开系统外观设置") {
+                                model.openAppearanceSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            Button("重新检查") {
+                                model.recheckAppearancePolicy()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                } else if model.appearancePolicy == .unknown {
+                    HStack(spacing: 8) {
+                        Text("暂时无法确认系统外观策略")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                        Spacer(minLength: 4)
+                        Button("重新检查") {
+                            model.recheckAppearancePolicy()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                } else {
+                    if let preview = model.appearanceScheduleDraftPreviewText {
+                        Text(preview)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("保存并应用后会按当前时段调整 Mac 系统外观。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("取消") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.cancelAppearanceScheduleDraft()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isSavingAppearanceSchedule)
+
+                    Button(model.isSavingAppearanceSchedule ? "正在应用…" : "保存并应用") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.saveAndApplyAppearanceScheduleDraft()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!model.canSaveAppearanceScheduleDraft)
+                }
+                .padding(.top, 2)
+            } else if model.isAppearanceSchedulePaused, let pauseReason = model.appearanceSchedulePauseReason {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(pauseReason.detailMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        if pauseReason == .automaticPolicy {
+                            Button("打开系统外观设置") {
+                                model.openAppearanceSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        } else if pauseReason == .permissionDenied {
+                            Button("前往隐私与安全性 → 自动化") {
+                                model.openAutomationSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        } else {
+                            Button("重新检查") {
+                                model.recheckAppearancePolicy()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                        Spacer(minLength: 4)
+                        Button("恢复定时") {
+                            withAnimation(QuickSwitchMotion.drawer) {
+                                model.resumePausedAppearanceSchedule()
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(model.isSavingAppearanceSchedule)
+                    }
+                }
+            } else if let summary = model.appearanceScheduleRunningSummaryText {
+                Text(summary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if model.appearanceManualOverride != nil {
+                    Button("立即恢复计划") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.restoreAppearanceScheduleNow()
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .disabled(model.isSwitchingAppearance || model.isSavingAppearanceSchedule)
+                }
+            }
+
+            Text("仅在 QuickSwitch 运行时执行")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        }
+    }
+}
+
 private struct AppearanceSettingsCard: View {
     @EnvironmentObject private var model: QuickSwitchModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionEyebrow("液态玻璃质感")
+        VStack(alignment: .leading, spacing: 10) {
+            SectionEyebrow("面板外观")
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("底色不透明度")
+                    Text("玻璃底色不透明度")
                         .font(.system(size: 13, weight: .medium))
                     Spacer()
                     Text("\(Int(round(model.glassTintOpacity * 100)))%")
@@ -1086,7 +1696,7 @@ private struct AppearanceSettingsCard: View {
                 ForEach(GlassPreset.allCases) { preset in
                     let isSelected = abs(model.glassTintOpacity - preset.opacity) < 0.03
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(QuickSwitchMotion.drawer) {
                             model.glassTintOpacity = preset.opacity
                         }
                     } label: {
@@ -1143,57 +1753,113 @@ final class HoverState: ObservableObject {
     @Published var isHovered = false
 }
 
+// Use a real AppKit control beside the label button. AppKit owns mouse tracking,
+// keyboard activation and accessibility for the square.
+private struct VisibilityCheckbox: NSViewRepresentable {
+    let title: String
+    @Binding var isOn: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    @MainActor final class Coordinator: NSObject {
+        var value: Binding<Bool>
+        init(_ value: Binding<Bool>) { self.value = value }
+
+        @objc func changed(_ sender: NSButton) {
+            value.wrappedValue = sender.state == .on
+            // The model may reject hiding the last visible item.
+            sender.state = value.wrappedValue ? .on : .off
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($isOn) }
+
+    func makeNSView(context: Context) -> NSButton {
+        let box = NSButton(checkboxWithTitle: "", target: context.coordinator,
+                           action: #selector(Coordinator.changed(_:)))
+        box.setAccessibilityLabel(title)
+        return box
+    }
+
+    func updateNSView(_ box: NSButton, context: Context) {
+        context.coordinator.value = $isOn
+        box.isEnabled = enabled
+        let state: NSControl.StateValue = isOn ? .on : .off
+        if box.state != state { box.state = state }
+    }
+}
+
 private struct DisplayItemRow: View {
     @EnvironmentObject private var model: QuickSwitchModel
     @StateObject private var hover = HoverState()
     let item: PanelItem
 
     var body: some View {
-        let isVisible = model.isVisible(item)
+        let visibility = model.visibilityBinding(for: item)
+        let isVisible = visibility.wrappedValue
         let lockLastItem = isVisible && model.visibleItemCount <= 1
 
-        Button {
-            guard !lockLastItem else { return }
-            withAnimation(.easeOut(duration: 0.16)) {
-                model.setItemVisible(!isVisible, for: item)
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Text(item.title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.primary)
-                if model.isItemCurrentlyActive(item) {
-                    Text("运行中")
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                        .foregroundStyle(Color.accentColor)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 0) {
+                Button {
+                    visibility.wrappedValue.toggle()
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(item.title)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary)
+                        if model.isItemCurrentlyActive(item) {
+                            Text("运行中")
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.leading, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: 8)
-                Toggle(item.title, isOn: .constant(isVisible))
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .disabled(lockLastItem)
-                    .allowsHitTesting(false)
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                VisibilityCheckbox(title: item.title, isOn: visibility)
+                    .frame(width: 16, height: 16)
+                    .padding(.trailing, 6)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(hover.isHovered && !lockLastItem ? Color.primary.opacity(0.06) : Color.clear)
             )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(lockLastItem)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                hover.isHovered = hovering
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: DisplayRowBounds.self, value: [
+                    item: proxy.frame(in: .named(SwitchHitRegistry.coordinateSpaceName))
+                ])
+            })
+            .disabled(lockLastItem)
+            .onHover { hovering in
+                withAnimation(QuickSwitchMotion.hover) { hover.isHovered = hovering }
+            }
+            .help(lockLastItem ? "至少保留一个显示项目" : (isVisible ? "在主面板隐藏" : "在主面板显示"))
+
+            if item == .darkMode && !isVisible && model.appearanceSchedule.isEnabled {
+                HStack(spacing: 6) {
+                    Text(model.isAppearanceSchedulePaused ? "定时已暂停" : "定时仍在运行")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("重新显示") {
+                        withAnimation(QuickSwitchMotion.drawer) {
+                            model.setItemVisible(true, for: .darkMode)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5))
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 2)
             }
         }
-        .accessibilityLabel(item.title)
-        .accessibilityValue(isVisible ? "已显示" : "已隐藏")
     }
 }
 
@@ -1260,7 +1926,8 @@ struct DropletSwitchGesture: Sendable {
     }
 
     static func projectedIsOn(initialIsOn: Bool, dx: CGFloat) -> Bool {
-        (baseOffset(isOn: initialIsOn) + softDelta(dx)) >= 0
+        let pos = baseOffset(isOn: initialIsOn) + softDelta(dx)
+        return initialIsOn ? (pos > 0) : (pos >= 0)
     }
 
     mutating func update(dx: CGFloat, dy: CGFloat) -> CGFloat? {
@@ -1329,7 +1996,7 @@ final class DropletSwitchState: ObservableObject {
         settleTask = nil
         dragBaseIsOn = initialIsOn
         dragTranslationX = nil
-        withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) {
+        withAnimation(QuickSwitchMotion.press) {
             isPressed = true
         }
     }
@@ -1344,7 +2011,7 @@ final class DropletSwitchState: ObservableObject {
     }
 
     func finishPress(didChangeValue: Bool, commitValue: () -> Void) {
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.76)) {
+        withAnimation(QuickSwitchMotion.switchSpring) {
             dragTranslationX = nil
             dragBaseIsOn = nil
             isPressed = false
@@ -1354,28 +2021,28 @@ final class DropletSwitchState: ObservableObject {
             }
         }
         if didChangeValue {
-            scheduleSettle(delayMilliseconds: 260)
+            scheduleSettle(delayMilliseconds: 220)
         } else if isMorphing {
-            scheduleSettle(delayMilliseconds: 150)
+            scheduleSettle(delayMilliseconds: 120)
         }
     }
 
     func cancelInteraction() {
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+        withAnimation(QuickSwitchMotion.switchSpring) {
             dragTranslationX = nil
             dragBaseIsOn = nil
             isPressed = false
         }
         if isMorphing {
-            scheduleSettle(delayMilliseconds: 120)
+            scheduleSettle(delayMilliseconds: 110)
         }
     }
 
     func triggerMorph() {
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.74)) {
+        withAnimation(QuickSwitchMotion.switchSpring) {
             isMorphing = true
         }
-        scheduleSettle(delayMilliseconds: 260)
+        scheduleSettle(delayMilliseconds: 220)
     }
 
     private func scheduleSettle(delayMilliseconds: Int) {
@@ -1383,7 +2050,7 @@ final class DropletSwitchState: ObservableObject {
         settleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMilliseconds))
             guard !Task.isCancelled, let self else { return }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+            withAnimation(QuickSwitchMotion.switchSpring) {
                 self.isMorphing = false
             }
             self.settleTask = nil
@@ -1450,7 +2117,7 @@ private struct LiquidDropletSwitch: View {
         .frame(width: DropletSwitchGesture.hitWidth, height: DropletSwitchGesture.hitHeight)
         .contentShape(Rectangle())
         .opacity(isEnabled ? 1.0 : 0.45)
-        .animation(state.isActivelyDragging ? nil : .spring(response: 0.30, dampingFraction: 0.76), value: isOn)
+        .animation(state.isActivelyDragging ? nil : QuickSwitchMotion.switchSpring, value: isOn)
         .background(
             GeometryReader { proxy in
                 let frame = proxy.frame(in: .named(SwitchHitRegistry.coordinateSpaceName))
@@ -1555,7 +2222,8 @@ struct PressScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? scale : 1.0)
-            .animation(.spring(response: 0.18, dampingFraction: 0.72), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(QuickSwitchMotion.press, value: configuration.isPressed)
     }
 }
 
@@ -1580,7 +2248,7 @@ private struct FooterQuitButton: View {
         .disabled(disabled)
         .buttonStyle(PressScaleButtonStyle(scale: 0.95))
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(QuickSwitchMotion.hover) {
                 hover.isHovered = hovering
             }
         }
@@ -1661,12 +2329,61 @@ private struct IconBadge: View {
     }
 }
 
+private struct LidAutoDisplaySleepRow: View {
+    @Binding var isOn: Bool
+    let disabled: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                isOn.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isOn ? "moon.fill" : "display")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isOn ? Color.orange : Color.secondary)
+                        .frame(width: 16)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("合盖自动熄屏")
+                            .font(.system(size: 12, weight: .medium))
+                        Text(isOn ? "仅内建屏时合盖熄屏，不影响外屏" : "默认关闭，不主动干预屏幕熄灭")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+
+            Toggle("", isOn: $isOn)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .disabled(disabled)
+        }
+        .opacity(disabled ? 0.55 : 1)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .help("仅使用内建屏幕时，合盖自动熄屏；连接外接屏或退出应用时自动交由系统管理。")
+    }
+}
+
 private struct ControlFeatureRow: View {
     let switchID: String
     let symbol: String
     let tint: Color
     let title: String
     let detail: String
+    var accessibilityDetail: String? = nil
     @Binding var isOn: Bool
     let isPending: Bool
 
@@ -1689,7 +2406,12 @@ private struct ControlFeatureRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(title)
+            .accessibilityValue(accessibilityDetail ?? detail)
+            .help(accessibilityDetail ?? detail)
 
             Spacer(minLength: 4)
 
@@ -1708,6 +2430,7 @@ private struct ControlFeatureRow: View {
 
 private struct HeaderCircleButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var hover = HoverState()
     let systemName: String
     let helpText: String
     let tintOpacity: Double
@@ -1722,31 +2445,53 @@ private struct HeaderCircleButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.88))
-                .frame(width: 46, height: 46)
-                .modifier(InteractiveCircleGlassModifier(tint: adaptiveTint))
-                .contentShape(Circle())
+            ZStack {
+                Circle()
+                    .fill(Color.primary.opacity(hover.isHovered ? 0.08 : 0.0))
+                Image(systemName: systemName)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.88))
+            }
+            .frame(width: 46, height: 46)
+            .modifier(CircleGlassModifier(tint: adaptiveTint))
+            .contentShape(Circle())
         }
         .buttonStyle(PressScaleButtonStyle(scale: 0.93))
+        .onHover { hovering in
+            withAnimation(QuickSwitchMotion.hover) {
+                hover.isHovered = hovering
+            }
+        }
         .help(helpText)
     }
 }
 
-private struct InteractiveCircleGlassModifier: ViewModifier {
+private struct CircleGlassModifier: ViewModifier {
     let tint: Color
 
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
-            content.glassEffect(.clear.tint(tint).interactive(), in: Circle())
+            // Avoid .interactive() inside GlassEffectContainer: combining .interactive() with
+            // custom press-scale and window alpha fade-in causes macOS 26/27 Liquid Glass to
+            // occasionally drop the circular backing surface on open/transition.
+            content.glassEffect(.clear.tint(tint), in: Circle())
         } else {
-            content.background(Circle().fill(Color.primary.opacity(0.08)))
+            fallback(content)
         }
         #else
-        content.background(Circle().fill(Color.primary.opacity(0.08)))
+        fallback(content)
         #endif
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        content
+            .background(
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Circle().fill(tint))
+                    .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+            )
     }
 }
 
