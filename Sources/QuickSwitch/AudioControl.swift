@@ -34,6 +34,64 @@ struct AudioOutputDevice: Identifiable, Equatable, Sendable {
     }
 }
 
+struct AudioInputDevice: Identifiable, Equatable, Sendable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let transportType: UInt32
+    let isDefault: Bool
+    let canBeDefault: Bool
+
+    init(
+        id: AudioDeviceID,
+        uid: String,
+        name: String,
+        transportType: UInt32,
+        isDefault: Bool,
+        canBeDefault: Bool = true
+    ) {
+        self.id = id
+        self.uid = uid
+        self.name = name
+        self.transportType = transportType
+        self.isDefault = isDefault
+        self.canBeDefault = canBeDefault
+    }
+
+    var symbolName: String {
+        switch transportType {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return name.localizedCaseInsensitiveContains("AirPods") ? "airpodspro" : "headphones"
+        case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate:
+            return "waveform"
+        default:
+            if name.localizedCaseInsensitiveContains("iPhone") {
+                return "iphone"
+            }
+            if name.localizedCaseInsensitiveContains("iPad") {
+                return "ipad"
+            }
+            return "mic.fill"
+        }
+    }
+}
+
+struct InputDeviceCandidate: Equatable, Sendable {
+    let id: AudioDeviceID
+    let uid: String?
+    let name: String?
+    let transportType: UInt32
+    let inputChannelCount: Int
+    let isAlive: Bool
+    let isHidden: Bool
+    let canBeDefaultInput: Bool
+}
+
+enum InputDeviceEnumerationResult: Equatable, Sendable {
+    case success([InputDeviceCandidate])
+    case failure(OSStatus)
+}
+
 struct AudioAppDescriptor: Identifiable, Equatable, Sendable {
     /// Stable key for grouping multi-process apps (bundle ID or "pid:<pid>").
     let id: String
@@ -69,6 +127,11 @@ struct SystemAudioSnapshot: Equatable, Sendable {
     let supportsPerAppVolume: Bool
     let lastTapReconcileError: AudioControlError?
     var inputDeviceKey: String? = nil
+    var inputDevices: [AudioInputDevice] = []
+    var defaultInputDeviceID: AudioDeviceID? = nil
+    var defaultInputDeviceUID: String? = nil
+    var inputDeviceEnumerationFailed: Bool = false
+    var defaultInputMissingFromList: Bool = false
 
     static let empty = SystemAudioSnapshot(
         outputDevices: [],
@@ -106,9 +169,11 @@ protocol AudioControlling: AnyObject, Sendable {
     func setOutputVolume(_ volume: Float) -> AudioControlError?
     func setOutputMuted(_ muted: Bool) -> AudioControlError?
     func setDefaultOutputDevice(_ deviceID: AudioDeviceID) -> AudioControlError?
+    func setDefaultOutputDevice(_ deviceID: AudioDeviceID, expectedUID: String?) -> AudioControlError?
     func setAlertVolume(_ volume: Float) -> AudioControlError?
     func setInputMuted(_ muted: Bool) -> AudioControlError?
     func setInputMuted(_ muted: Bool, expectedDevice: String?) -> AudioControlError?
+    func setDefaultInputDevice(_ deviceID: AudioDeviceID, expectedUID: String) -> AudioControlError?
 
     func setAppVolume(_ volume: Float, muted: Bool, for app: AudioAppDescriptor) -> AudioControlError?
     func releaseAppTap(appID: String)
@@ -117,6 +182,10 @@ protocol AudioControlling: AnyObject, Sendable {
 }
 
 extension AudioControlling {
+    func setDefaultOutputDevice(_ deviceID: AudioDeviceID, expectedUID: String?) -> AudioControlError? {
+        setDefaultOutputDevice(deviceID)
+    }
+
     func setInputMuted(_ muted: Bool, expectedDevice: String?) -> AudioControlError? {
         setInputMuted(muted)
     }
@@ -210,7 +279,7 @@ protocol ProcessTapPipelineBackend: Sendable {
 struct LiveProcessTapBackend: ProcessTapPipelineBackend {
     func createProcessTap(appID: String, processObjectIDs: [AudioObjectID]) -> (status: OSStatus, tapID: AudioObjectID, tapUUID: String?) {
         let tapDesc = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
-        tapDesc.name = "QuickSwitch-\(appID)"
+        tapDesc.name = "YuBox-\(appID)"
         tapDesc.muteBehavior = .mutedWhenTapped
         tapDesc.isPrivate = true
         tapDesc.isExclusive = false
@@ -225,9 +294,9 @@ struct LiveProcessTapBackend: ProcessTapPipelineBackend {
     }
 
     func createAggregateDevice(appID: String, outputDeviceUID: String, tapUUID: String) -> (status: OSStatus, deviceID: AudioObjectID) {
-        let aggUID = "com.quickswitch.tap.\(UUID().uuidString)"
+        let aggUID = "com.yubox.tap.\(UUID().uuidString)"
         let aggDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "QuickSwitch-Tap-\(appID)",
+            kAudioAggregateDeviceNameKey: "YuBox-Tap-\(appID)",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceMainSubDeviceKey: outputDeviceUID,
             kAudioAggregateDeviceIsPrivateKey: true,
@@ -340,7 +409,7 @@ final class ProcessTapSession {
         case OSStatus(kAudioHardwareIllegalOperationError),
              OSStatus(kAudioHardwareUnspecifiedError):
             return AudioControlError(
-                "未能开启应用音频分流，请确认已在“隐私与安全性 → 录屏与系统音频录制”中允许 QuickSwitch（错误码 \(status)）。",
+                "未能开启应用音频分流，请确认已在“隐私与安全性 → 录屏与系统音频录制”中允许 YuBox（错误码 \(status)）。",
                 needsAudioCapturePermission: true
             )
         default:
@@ -667,7 +736,7 @@ enum InputSoftwareMuteEvaluator {
 
 final class SystemAudioController: AudioControlling, @unchecked Sendable {
     private static let alertVolumePrefKey = "com.apple.sound.beep.volume"
-    private let queue = DispatchQueue(label: "com.quickswitch.audio", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.yubox.audio", qos: .userInitiated)
     private let ownPID = getpid()
 
     private let tapBackend: (any ProcessTapPipelineBackend)?
@@ -682,6 +751,15 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
     private let customInputExpectedChannelCount: (@Sendable (AudioDeviceID) -> Int?)?
     private let customInputChannelReader: (@Sendable (AudioDeviceID) -> [InputChannelReading])?
     private let customInputChannelWriter: (@Sendable (AudioDeviceID, UInt32, Float) -> Bool)?
+    private let customInputDeviceEnumeration: (@Sendable () -> InputDeviceEnumerationResult)?
+    private let customIsDefaultInputSettable: (@Sendable () -> (exists: Bool, settable: Bool, status: OSStatus))?
+    private let customSetDefaultInputDevice: (@Sendable (AudioDeviceID) -> OSStatus)?
+    private let customInputDeviceUID: (@Sendable (AudioDeviceID) -> String?)?
+    private let customInputDeviceName: (@Sendable (AudioDeviceID) -> String?)?
+    private let inputSwitchConfirmTimeout: TimeInterval
+
+    private let inputSwitchWaitersLock = NSLock()
+    private var inputSwitchWaiters: [UUID: DispatchSemaphore] = [:]
 
     private var savedOutputVolumes: [String: Float] = [:]
     private var savedInputLevels: [String: [InputChannelReading]] = [:]
@@ -713,7 +791,9 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
     private var listenerBlocksInstalled = false
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     private var monitoredOutputDeviceID: AudioDeviceID?
+    private var monitoredOutputDeviceUID: String?
     private var monitoredInputDeviceID: AudioDeviceID?
+    private var monitoredInputDeviceUID: String?
     private var onChangedCallback: (@Sendable () -> Void)?
 
     /// Perceptual loudness curve: converts linear slider [0, 1] into natural ear-linear gain [0, 1].
@@ -752,7 +832,13 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         customInputHardwareMuteWriter: (@Sendable (AudioDeviceID, Bool) -> Bool)? = nil,
         customInputExpectedChannelCount: (@Sendable (AudioDeviceID) -> Int?)? = nil,
         customInputChannelReader: (@Sendable (AudioDeviceID) -> [InputChannelReading])? = nil,
-        customInputChannelWriter: (@Sendable (AudioDeviceID, UInt32, Float) -> Bool)? = nil
+        customInputChannelWriter: (@Sendable (AudioDeviceID, UInt32, Float) -> Bool)? = nil,
+        customInputDeviceEnumeration: (@Sendable () -> InputDeviceEnumerationResult)? = nil,
+        customIsDefaultInputSettable: (@Sendable () -> (exists: Bool, settable: Bool, status: OSStatus))? = nil,
+        customSetDefaultInputDevice: (@Sendable (AudioDeviceID) -> OSStatus)? = nil,
+        customInputDeviceUID: (@Sendable (AudioDeviceID) -> String?)? = nil,
+        customInputDeviceName: (@Sendable (AudioDeviceID) -> String?)? = nil,
+        inputSwitchConfirmTimeout: TimeInterval = 1.5
     ) {
         self.tapBackend = tapBackend
         self.installHardwareListeners = installHardwareListeners
@@ -764,17 +850,55 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         self.customInputExpectedChannelCount = customInputExpectedChannelCount
         self.customInputChannelReader = customInputChannelReader
         self.customInputChannelWriter = customInputChannelWriter
+        self.customInputDeviceEnumeration = customInputDeviceEnumeration
+        self.customIsDefaultInputSettable = customIsDefaultInputSettable
+        self.customSetDefaultInputDevice = customSetDefaultInputDevice
+        self.customInputDeviceUID = customInputDeviceUID
+        self.customInputDeviceName = customInputDeviceName
+        self.inputSwitchConfirmTimeout = max(0.05, inputSwitchConfirmTimeout)
         if installHardwareListeners {
             installCoreAudioListeners()
         }
     }
 
     deinit {
+        signalInputSwitchWaiters()
         queue.sync {
             audioStopped = true
             onChangedCallback = nil
             removeCoreAudioListenersLocked()
             releaseAllLocked()
+        }
+    }
+
+    func notifyHardwarePropertyChangedForTesting() {
+        signalInputSwitchWaiters()
+        queue.sync {
+            handleSystemAudioPropertyChanged()
+        }
+    }
+
+    private func registerInputSwitchWaiter() -> (UUID, DispatchSemaphore) {
+        let id = UUID()
+        let sem = DispatchSemaphore(value: 0)
+        inputSwitchWaitersLock.lock()
+        inputSwitchWaiters[id] = sem
+        inputSwitchWaitersLock.unlock()
+        return (id, sem)
+    }
+
+    private func unregisterInputSwitchWaiter(_ id: UUID) {
+        inputSwitchWaitersLock.lock()
+        inputSwitchWaiters.removeValue(forKey: id)
+        inputSwitchWaitersLock.unlock()
+    }
+
+    private func signalInputSwitchWaiters() {
+        inputSwitchWaitersLock.lock()
+        let waiters = Array(inputSwitchWaiters.values)
+        inputSwitchWaitersLock.unlock()
+        for sem in waiters {
+            sem.signal()
         }
     }
 
@@ -820,22 +944,26 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         guard let block = listenerBlock else { return }
 
         let nextOut = readDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
-        if monitoredOutputDeviceID != nextOut {
+        let nextOutUID = nextOut.flatMap { readValidDeviceUIDLocked($0) }
+        if monitoredOutputDeviceID != nextOut || monitoredOutputDeviceUID != nextOutUID {
             if let oldOut = monitoredOutputDeviceID {
                 removeDeviceListeners(deviceID: oldOut, scope: kAudioDevicePropertyScopeOutput, block: block)
             }
             monitoredOutputDeviceID = nextOut
+            monitoredOutputDeviceUID = nextOutUID
             if let newOut = nextOut {
                 addDeviceListeners(deviceID: newOut, scope: kAudioDevicePropertyScopeOutput, block: block)
             }
         }
 
         let nextIn = readDefaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
-        if monitoredInputDeviceID != nextIn {
+        let nextInUID = nextIn.flatMap { readValidDeviceUIDLocked($0) }
+        if monitoredInputDeviceID != nextIn || monitoredInputDeviceUID != nextInUID {
             if let oldIn = monitoredInputDeviceID {
                 removeDeviceListeners(deviceID: oldIn, scope: kAudioDevicePropertyScopeInput, block: block)
             }
             monitoredInputDeviceID = nextIn
+            monitoredInputDeviceUID = nextInUID
             if let newIn = nextIn {
                 addDeviceListeners(deviceID: newIn, scope: kAudioDevicePropertyScopeInput, block: block)
             }
@@ -890,10 +1018,12 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         if let oldOut = monitoredOutputDeviceID {
             removeDeviceListeners(deviceID: oldOut, scope: kAudioDevicePropertyScopeOutput, block: block)
             monitoredOutputDeviceID = nil
+            monitoredOutputDeviceUID = nil
         }
         if let oldIn = monitoredInputDeviceID {
             removeDeviceListeners(deviceID: oldIn, scope: kAudioDevicePropertyScopeInput, block: block)
             monitoredInputDeviceID = nil
+            monitoredInputDeviceUID = nil
         }
         var selectors: [AudioObjectPropertySelector] = [
             kAudioHardwarePropertyDefaultOutputDevice,
@@ -922,6 +1052,7 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
 
     private func handleSystemAudioPropertyChanged() {
         dispatchPrecondition(condition: .onQueue(queue))
+        signalInputSwitchWaiters()
         guard !audioStopped else { return }
         refreshDevicePropertyListenersLocked()
         reconcileActiveTapsLocked()
@@ -954,7 +1085,43 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
             let alertVol = installHardwareListeners ? readAlertVolume() : 1.0
 
             let defaultIn = resolveDefaultInputDeviceIDLocked()
-            let inputDeviceKey = defaultIn.map(deviceKey)
+            let inputEnum = readInputDevicesLocked(defaultInputID: defaultIn)
+            let inputDevices = inputEnum.devices
+            let inputEnumerationFailed = inputEnum.failed
+
+            let rawInputDeviceKey = defaultIn.flatMap { resolveInputDeviceKeyLocked($0) }
+            let matchedDefaultInput: AudioInputDevice? = {
+                guard let defaultIn else { return nil }
+                if let key = rawInputDeviceKey {
+                    return inputDevices.first(where: { $0.id == defaultIn && $0.uid == key })
+                }
+                return nil
+            }()
+
+            let defaultInputMissingFromList: Bool
+            if inputEnumerationFailed {
+                defaultInputMissingFromList = (defaultIn != nil)
+            } else if defaultIn != nil && matchedDefaultInput == nil {
+                defaultInputMissingFromList = true
+            } else {
+                defaultInputMissingFromList = false
+            }
+
+            let sanitizedInputDevices: [AudioInputDevice] = defaultInputMissingFromList
+                ? inputDevices.map {
+                    AudioInputDevice(
+                        id: $0.id,
+                        uid: $0.uid,
+                        name: $0.name,
+                        transportType: $0.transportType,
+                        isDefault: false,
+                        canBeDefault: $0.canBeDefault
+                    )
+                }
+                : inputDevices
+
+            let inputDeviceKey: String? = (defaultIn != nil && rawInputDeviceKey != nil) ? rawInputDeviceKey : nil
+            let defaultInputDeviceUID: String? = matchedDefaultInput?.uid ?? inputDeviceKey
             var hasInput = false
             var inputName: String?
             var inputMuted = false
@@ -962,15 +1129,14 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
             var inputMuteUsesSoftwareGain = false
             if let defaultIn {
                 hasInput = true
-                inputName = installHardwareListeners
-                    ? readStringProperty(objectID: defaultIn, selector: kAudioObjectPropertyName)
-                    : "模拟输入设备"
-                if let hwMute = readInputHardwareMuteLocked(deviceID: defaultIn), hwMute.settable {
-                    inputMuted = hwMute.muted
-                    canMuteInput = true
-                    inputMuteUsesSoftwareGain = false
-                } else if let key = inputDeviceKey {
-                    if let inputState = completeInputReadings(defaultIn, key: key) {
+                inputName = matchedDefaultInput?.name ?? resolveInputDeviceNameLocked(defaultIn)
+                // Devices with no verifiable UID or unreadable state must never be reported as safely muted.
+                if let key = inputDeviceKey, !inputEnumerationFailed, !defaultInputMissingFromList {
+                    if let hwMute = readInputHardwareMuteLocked(deviceID: defaultIn), hwMute.settable {
+                        inputMuted = hwMute.muted
+                        canMuteInput = true
+                        inputMuteUsesSoftwareGain = false
+                    } else if let inputState = completeInputReadings(defaultIn, key: key) {
                         // Always driven purely by live hardware readings — never trust a stale mute flag.
                         inputMuted = InputSoftwareMuteEvaluator.isSoftwareMuted(readings: inputState.allReadings)
                         canMuteInput = true
@@ -1020,7 +1186,12 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
                 appliedAppStates: appliedStates,
                 supportsPerAppVolume: supportsPerApp,
                 lastTapReconcileError: reconcileErr,
-                inputDeviceKey: inputDeviceKey
+                inputDeviceKey: inputDeviceKey,
+                inputDevices: sanitizedInputDevices,
+                defaultInputDeviceID: defaultIn,
+                defaultInputDeviceUID: defaultInputDeviceUID,
+                inputDeviceEnumerationFailed: inputEnumerationFailed,
+                defaultInputMissingFromList: defaultInputMissingFromList
             )
         }
     }
@@ -1077,14 +1248,34 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
     }
 
     func setDefaultOutputDevice(_ deviceID: AudioDeviceID) -> AudioControlError? {
+        setDefaultOutputDevice(deviceID, expectedUID: nil)
+    }
+
+    func setDefaultOutputDevice(_ deviceID: AudioDeviceID, expectedUID: String?) -> AudioControlError? {
         queue.sync {
             guard !audioStopped else { return AudioControlError("应用正在退出。") }
+            let scope = kAudioDevicePropertyScopeOutput
+            guard let uid = eligibleUID(deviceID, scope: scope, channels: channelCount(deviceID: deviceID, scope: scope)),
+                  Self.matchesRoute(uid, expected: expectedUID) else {
+                return AudioControlError("输出设备已变化或不可用，请重新选择。")
+            }
             var target = deviceID
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
+            var settable: DarwinBoolean = false
+            let settableStatus = AudioObjectIsPropertySettable(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                &settable
+            )
+            guard AudioObjectHasProperty(AudioObjectID(kAudioObjectSystemObject), &addr),
+                  settableStatus == noErr,
+                  settable.boolValue else {
+                return AudioControlError("系统当前不允许更改默认输出设备（状态 \(settableStatus)）。")
+            }
             let status = AudioObjectSetPropertyData(
                 AudioObjectID(kAudioObjectSystemObject),
                 &addr,
@@ -1151,7 +1342,172 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         return 1.0
     }
 
-    // MARK: - Microphone Input Mute (Hardware Mute + Verified Multi-Channel Software Gain)
+    // MARK: - Microphone Input Device Selection & Mute
+
+    static func filterInputDevices(
+        candidates: [InputDeviceCandidate],
+        defaultInputID: AudioDeviceID?
+    ) -> [AudioInputDevice] {
+        var byUID: [String: AudioInputDevice] = [:]
+        var orderedUIDs: [String] = []
+        for candidate in candidates {
+            guard candidate.inputChannelCount > 0,
+                  candidate.isAlive,
+                  !candidate.isHidden,
+                  candidate.canBeDefaultInput else {
+                continue
+            }
+            guard let rawUID = candidate.uid?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawUID.isEmpty,
+                  !Self.isPrivateTapUID(rawUID) else {
+                continue
+            }
+            let trimmedName = candidate.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = (trimmedName?.isEmpty == false) ? trimmedName! : "未知麦克风"
+            let device = AudioInputDevice(
+                id: candidate.id,
+                uid: rawUID,
+                name: resolvedName,
+                transportType: candidate.transportType,
+                isDefault: candidate.id == defaultInputID,
+                canBeDefault: candidate.canBeDefaultInput
+            )
+            if let existing = byUID[rawUID] {
+                if !existing.isDefault && device.isDefault {
+                    byUID[rawUID] = device
+                }
+            } else {
+                byUID[rawUID] = device
+                orderedUIDs.append(rawUID)
+            }
+        }
+        return orderedUIDs.compactMap { byUID[$0] }
+    }
+
+    func setDefaultInputDevice(_ deviceID: AudioDeviceID, expectedUID: String) -> AudioControlError? {
+        let trimmedExpectedUID = expectedUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpectedUID.isEmpty, !Self.isPrivateTapUID(trimmedExpectedUID) else {
+            return AudioControlError("目标麦克风标识无效，无法切换。")
+        }
+
+        enum PrepareOutcome {
+            case alreadyDefault
+            case failed(AudioControlError)
+            case submitted(initialDefaultUID: String?, waiterID: UUID, semaphore: DispatchSemaphore)
+        }
+
+        let prepare: PrepareOutcome = queue.sync {
+            guard !audioStopped else {
+                return .failed(AudioControlError("应用正在退出。"))
+            }
+
+            let currentDefaultID = resolveDefaultInputDeviceIDLocked()
+            let currentDefaultUID = currentDefaultID.flatMap { resolveInputDeviceKeyLocked($0) }
+            let enumResult = readInputDevicesLocked(defaultInputID: currentDefaultID)
+            guard !enumResult.failed else {
+                return .failed(AudioControlError("无法读取当前麦克风列表，请稍后重试。"))
+            }
+
+            guard let target = enumResult.devices.first(where: { $0.uid == trimmedExpectedUID && $0.id == deviceID }) else {
+                if let reused = enumResult.devices.first(where: { $0.id == deviceID }), reused.uid != trimmedExpectedUID {
+                    return .failed(AudioControlError("目标麦克风设备标识已变化，请重新选择。"))
+                }
+                return .failed(AudioControlError("目标麦克风已断开或当前不可设为默认输入。"))
+            }
+
+            guard target.canBeDefault else {
+                return .failed(AudioControlError("所选设备当前不支持设为系统默认输入。"))
+            }
+
+            if currentDefaultID == deviceID && currentDefaultUID == trimmedExpectedUID {
+                return .alreadyDefault
+            }
+
+            let settableCheck = checkDefaultInputPropertySettableLocked()
+            guard settableCheck.exists && settableCheck.settable && settableCheck.status == noErr else {
+                return .failed(AudioControlError("系统当前不允许更改默认麦克风（状态 \(settableCheck.status)）。"))
+            }
+
+            guard !installHardwareListeners || readValidDeviceUIDLocked(deviceID) == trimmedExpectedUID else {
+                return .failed(AudioControlError("麦克风设备已变化，请重新选择。"))
+            }
+            let (waiterID, semaphore) = registerInputSwitchWaiter()
+            let status = writeDefaultInputDeviceRawLocked(deviceID)
+            guard status == noErr else {
+                unregisterInputSwitchWaiter(waiterID)
+                return .failed(AudioControlError("未能切换默认麦克风（错误码 \(status)）。"))
+            }
+
+            return .submitted(initialDefaultUID: currentDefaultUID, waiterID: waiterID, semaphore: semaphore)
+        }
+
+        switch prepare {
+        case .alreadyDefault:
+            return nil
+        case .failed(let error):
+            return error
+        case .submitted(let initialDefaultUID, let waiterID, let semaphore):
+            defer { unregisterInputSwitchWaiter(waiterID) }
+            let deadline = Date().addingTimeInterval(inputSwitchConfirmTimeout)
+
+            while true {
+                enum VerifyOutcome {
+                    case confirmed
+                    case failed(AudioControlError)
+                    case pending
+                }
+
+                let check: VerifyOutcome = queue.sync {
+                    if audioStopped {
+                        return .failed(AudioControlError("应用正在退出。"))
+                    }
+                    let liveDefaultID = resolveDefaultInputDeviceIDLocked()
+                    let liveDefaultUID = liveDefaultID.flatMap { resolveInputDeviceKeyLocked($0) }
+                    let liveEnum = readInputDevicesLocked(defaultInputID: liveDefaultID)
+
+                    if !liveEnum.failed,
+                       let liveDefaultID,
+                       liveDefaultUID == trimmedExpectedUID,
+                       liveEnum.devices.contains(where: { $0.uid == trimmedExpectedUID && $0.id == liveDefaultID }) {
+                        refreshDevicePropertyListenersLocked()
+                        return .confirmed
+                    }
+
+                    if !liveEnum.failed,
+                       !liveEnum.devices.contains(where: { $0.uid == trimmedExpectedUID }) {
+                        refreshDevicePropertyListenersLocked()
+                        return .failed(AudioControlError("目标麦克风在切换过程中已断开。"))
+                    }
+
+                    if let liveDefaultUID,
+                       liveDefaultUID != trimmedExpectedUID,
+                       liveDefaultUID != initialDefaultUID {
+                        refreshDevicePropertyListenersLocked()
+                        return .failed(AudioControlError("系统已将默认麦克风切换为其他设备，请重新确认。"))
+                    }
+
+                    return .pending
+                }
+
+                switch check {
+                case .confirmed:
+                    return nil
+                case .failed(let err):
+                    return err
+                case .pending:
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        queue.sync {
+                            refreshDevicePropertyListenersLocked()
+                        }
+                        return AudioControlError("未能确认系统默认麦克风已切换，请检查系统声音设置。")
+                    }
+                    let waitSlice = min(remaining, 0.05)
+                    _ = semaphore.wait(timeout: .now() + waitSlice)
+                }
+            }
+        }
+    }
 
     func setInputMuted(_ muted: Bool) -> AudioControlError? {
         setInputMuted(muted, expectedDevice: nil)
@@ -1163,9 +1519,16 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
             guard let deviceID = resolveDefaultInputDeviceIDLocked() else {
                 return AudioControlError("未找到默认音频输入设备。")
             }
-            let key = deviceKey(deviceID)
+            guard let key = resolveInputDeviceKeyLocked(deviceID) else {
+                return AudioControlError("无法确认当前默认麦克风设备标识，请在系统设置中检查。")
+            }
             guard expectedDevice == nil || expectedDevice == key else {
                 return AudioControlError("默认麦克风已切换，请确认设备后重试。")
+            }
+            let scope = kAudioDevicePropertyScopeInput
+            guard !installHardwareListeners || eligibleUID(deviceID, scope: scope,
+                    channels: channelCount(deviceID: deviceID, scope: scope)) == key else {
+                return AudioControlError("麦克风不可用，请重新检查输入设备。")
             }
             if let hw = readInputHardwareMuteLocked(deviceID: deviceID), hw.settable {
                 guard hw.muted != muted else { return nil }
@@ -1173,9 +1536,9 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
                     return AudioControlError("未能确认麦克风静音状态，请检查系统设置和会议软件。")
                 }
                 let confirmed = readInputHardwareMuteLocked(deviceID: deviceID)?.muted == muted
-                let sameDevice = resolveDefaultInputDeviceIDLocked() == deviceID
+                let sameDevice = resolveDefaultInputDeviceIDLocked() == deviceID && resolveInputDeviceKeyLocked(deviceID) == key
                 guard confirmed && sameDevice else {
-                    let rolledBack = writeInputHardwareMuteLocked(hw.muted, deviceID: deviceID)
+                    let rolledBack = resolveInputDeviceKeyLocked(deviceID) == key && writeInputHardwareMuteLocked(hw.muted, deviceID: deviceID)
                         && readInputHardwareMuteLocked(deviceID: deviceID)?.muted == hw.muted
                     return AudioControlError(
                         rolledBack
@@ -1210,8 +1573,8 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
                 expectedAllElements: beforeAllElements,
                 deviceID: deviceID,
                 key: key
-            ), resolveDefaultInputDeviceIDLocked() == deviceID else {
-                let restored = writeAndCheckLevels(
+            ), resolveDefaultInputDeviceIDLocked() == deviceID, resolveInputDeviceKeyLocked(deviceID) == key else {
+                let restored = resolveInputDeviceKeyLocked(deviceID) == key && writeAndCheckLevels(
                     before,
                     expectingSilence: InputSoftwareMuteEvaluator.isSoftwareMuted(readings: before),
                     expectedAllElements: beforeAllElements,
@@ -1232,7 +1595,196 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         let controllable: [InputChannelReading]
     }
 
+    private func readValidDeviceUIDLocked(_ id: AudioDeviceID) -> String? {
+        if let customInputDeviceUID {
+            let trimmed = customInputDeviceUID(id)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        guard installHardwareListeners else { return nil }
+        let trimmed = readStringProperty(objectID: id, selector: kAudioDevicePropertyDeviceUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    private func resolveInputDeviceKeyLocked(_ id: AudioDeviceID) -> String? {
+        if customInputDeviceUID != nil {
+            return readValidDeviceUIDLocked(id)
+        }
+        if let customInputDeviceEnumeration {
+            if case .success(let candidates) = customInputDeviceEnumeration(),
+               let matched = candidates.first(where: { $0.id == id }),
+               let uid = matched.uid?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !uid.isEmpty {
+                return uid
+            }
+            return nil
+        }
+        if installHardwareListeners {
+            return readValidDeviceUIDLocked(id)
+        }
+        return "id:\(id)"
+    }
+
+    private func resolveInputDeviceNameLocked(_ id: AudioDeviceID) -> String? {
+        if let customInputDeviceName {
+            return customInputDeviceName(id)
+        }
+        if let customInputDeviceEnumeration {
+            if case .success(let candidates) = customInputDeviceEnumeration(),
+               let matched = candidates.first(where: { $0.id == id }) {
+                return matched.name
+            }
+            return nil
+        }
+        return installHardwareListeners
+            ? readStringProperty(objectID: id, selector: kAudioObjectPropertyName)
+            : "模拟输入设备"
+    }
+
+    private func readInputDevicesLocked(defaultInputID: AudioDeviceID?) -> (devices: [AudioInputDevice], failed: Bool) {
+        if let customInputDeviceEnumeration {
+            switch customInputDeviceEnumeration() {
+            case .success(let candidates):
+                return (Self.filterInputDevices(candidates: candidates, defaultInputID: defaultInputID), false)
+            case .failure:
+                return ([], true)
+            }
+        }
+        if installHardwareListeners {
+            switch enumerateLiveInputDeviceCandidatesLocked() {
+            case .success(let candidates):
+                return (Self.filterInputDevices(candidates: candidates, defaultInputID: defaultInputID), false)
+            case .failure:
+                return ([], true)
+            }
+        }
+        if let defaultInputID, let key = resolveInputDeviceKeyLocked(defaultInputID) {
+            let name = resolveInputDeviceNameLocked(defaultInputID) ?? "模拟输入设备"
+            return ([AudioInputDevice(
+                id: defaultInputID,
+                uid: key,
+                name: name,
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                isDefault: true
+            )], false)
+        }
+        return ([], false)
+    }
+
+    private func enumerateLiveInputDeviceCandidatesLocked() -> InputDeviceEnumerationResult {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        let sizeStatus = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &dataSize
+        )
+        guard sizeStatus == noErr else {
+            return .failure(sizeStatus)
+        }
+        if dataSize == 0 {
+            return .success([])
+        }
+        let stride = UInt32(MemoryLayout<AudioDeviceID>.stride)
+        guard dataSize % stride == 0 else {
+            return .failure(OSStatus(kAudioHardwareBadPropertySizeError))
+        }
+        let capacity = dataSize
+        let count = Int(dataSize / stride)
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        let dataStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        )
+        guard dataStatus == noErr else {
+            return .failure(dataStatus)
+        }
+        guard dataSize <= capacity, dataSize % stride == 0 else {
+            return .failure(OSStatus(kAudioHardwareBadPropertySizeError))
+        }
+
+        let actualCount = Int(dataSize / stride)
+        var candidates: [InputDeviceCandidate] = []
+        candidates.reserveCapacity(actualCount)
+        for devID in deviceIDs.prefix(actualCount) {
+            let inChannels = channelCount(deviceID: devID, scope: kAudioDevicePropertyScopeInput)
+            guard let uid = eligibleUID(devID, scope: kAudioDevicePropertyScopeInput, channels: inChannels) else { continue }
+            let name = readStringProperty(objectID: devID, selector: kAudioObjectPropertyName)
+            let transport = readUInt32Property(objectID: devID, selector: kAudioDevicePropertyTransportType) ?? 0
+            candidates.append(InputDeviceCandidate(
+                id: devID,
+                uid: uid,
+                name: name,
+                transportType: transport,
+                inputChannelCount: inChannels,
+                isAlive: true,
+                isHidden: false,
+                canBeDefaultInput: true
+            ))
+        }
+        return .success(candidates)
+    }
+
+    private func checkDefaultInputPropertySettableLocked() -> (exists: Bool, settable: Bool, status: OSStatus) {
+        if let customIsDefaultInputSettable {
+            return customIsDefaultInputSettable()
+        }
+        guard installHardwareListeners else {
+            if customSetDefaultInputDevice != nil {
+                return (true, true, noErr)
+            }
+            return (false, false, OSStatus(kAudioHardwareUnknownPropertyError))
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(AudioObjectID(kAudioObjectSystemObject), &addr) else {
+            return (false, false, OSStatus(kAudioHardwareUnknownPropertyError))
+        }
+        var settable: DarwinBoolean = false
+        let status = AudioObjectIsPropertySettable(AudioObjectID(kAudioObjectSystemObject), &addr, &settable)
+        return (true, status == noErr && settable.boolValue, status)
+    }
+
+    private func writeDefaultInputDeviceRawLocked(_ deviceID: AudioDeviceID) -> OSStatus {
+        if let customSetDefaultInputDevice {
+            return customSetDefaultInputDevice(deviceID)
+        }
+        guard installHardwareListeners else {
+            return OSStatus(kAudioHardwareUnsupportedOperationError)
+        }
+        var target = deviceID
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size),
+            &target
+        )
+    }
+
     private func deviceKey(_ id: AudioDeviceID) -> String {
+        if let resolved = resolveInputDeviceKeyLocked(id) {
+            return resolved
+        }
         if installHardwareListeners,
            let uid = readStringProperty(objectID: id, selector: kAudioDevicePropertyDeviceUID) {
             return uid
@@ -1294,9 +1846,10 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         key: String,
         rollback: Bool = false
     ) -> Bool {
-        guard deviceKey(deviceID) == key else { return false }
+        guard resolveInputDeviceKeyLocked(deviceID) == key else { return false }
         var wroteAll = true
         for channel in target where channel.isSettable {
+            guard resolveInputDeviceKeyLocked(deviceID) == key else { return false }
             if !writeSingleInputChannelLocked(deviceID: deviceID, element: channel.element, value: channel.volume) {
                 wroteAll = false
             }
@@ -1460,12 +2013,14 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
 
     func shutdownAudio() {
         // A queued write either finishes before cleanup or observes the terminal state.
+        signalInputSwitchWaiters()
         queue.sync {
             audioStopped = true
             onChangedCallback = nil
             removeCoreAudioListenersLocked()
             releaseAllLocked()
         }
+        signalInputSwitchWaiters()
     }
 
     private func releaseAllLocked() {
@@ -1578,9 +2133,14 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
             return nil
         }
         if dataSize == 0 { return [] }
-        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+        guard dataSize % stride == 0 else { return nil }
+        let capacity = dataSize
+        let count = Int(dataSize / stride)
         var objectIDs = [AudioObjectID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &objectIDs) == noErr else {
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &objectIDs) == noErr,
+              dataSize <= capacity,
+              dataSize % stride == 0 else {
             return nil
         }
 
@@ -1762,6 +2322,75 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         return readStringProperty(objectID: devID, selector: kAudioDevicePropertyDeviceUID)
     }
 
+    // Inactive routes can still be selectable. Check direction and format, not running state.
+    struct RouteStream {
+        let direction: UInt32
+        let channels: UInt32
+        let rate: Double
+    }
+
+    static func matchesRoute(_ current: String?, expected: String?) -> Bool {
+        guard let current = current?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !current.isEmpty else { return false }
+        guard let expected else { return true }
+        let trimmedExpected = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpected.isEmpty else { return false }
+        return trimmedExpected == current
+    }
+
+    static func isPrivateTapUID(_ uid: String) -> Bool {
+        uid.hasPrefix("com.yubox.tap.") || uid.hasPrefix("com.quickswitch.tap.")
+    }
+
+    static func supportsRoute(scope: AudioObjectPropertyScope, uid: String?, alive: UInt32?,
+                              hidden: UInt32?, canDefault: UInt32?, channels: Int,
+                              streams: [RouteStream]) -> Bool {
+        guard let uid = uid?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uid.isEmpty, !isPrivateTapUID(uid),
+              alive == 1, hidden == 0, canDefault == 1, channels > 0,
+              scope == kAudioDevicePropertyScopeInput || scope == kAudioDevicePropertyScopeOutput
+        else { return false }
+        let direction: UInt32 = scope == kAudioDevicePropertyScopeInput ? 1 : 0
+        return streams.contains {
+            $0.direction == direction && $0.channels > 0 && $0.rate.isFinite && $0.rate > 0
+        }
+    }
+
+    private func routeStreams(_ id: AudioDeviceID, scope: AudioObjectPropertyScope) -> [RouteStream] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: scope,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var bytes: UInt32 = 0
+        let stride = UInt32(MemoryLayout<AudioStreamID>.stride)
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &bytes) == noErr,
+              bytes > 0, bytes % stride == 0 else { return [] }
+        let capacity = bytes
+        var ids = [AudioStreamID](repeating: 0, count: Int(bytes / stride))
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &bytes, &ids) == noErr,
+              bytes <= capacity, bytes % stride == 0 else { return [] }
+        return ids.prefix(Int(bytes / stride)).compactMap { stream in
+            guard let direction = readUInt32Property(objectID: stream, selector: kAudioStreamPropertyDirection)
+            else { return nil }
+            var format = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout.size(ofValue: format))
+            var property = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(stream, &property, 0, nil, &size, &format) == noErr,
+                  size == MemoryLayout<AudioStreamBasicDescription>.size else { return nil }
+            return RouteStream(direction: direction, channels: format.mChannelsPerFrame, rate: format.mSampleRate)
+        }
+    }
+
+    private func eligibleUID(_ id: AudioDeviceID, scope: AudioObjectPropertyScope, channels: Int) -> String? {
+        guard channels > 0, let uid = readValidDeviceUIDLocked(id),
+              Self.supportsRoute(scope: scope, uid: uid,
+                alive: readUInt32Property(objectID: id, selector: kAudioDevicePropertyDeviceIsAlive),
+                hidden: readUInt32Property(objectID: id, selector: kAudioDevicePropertyIsHidden),
+                canDefault: readUInt32Property(objectID: id, selector: kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: scope),
+                channels: channels, streams: routeStreams(id, scope: scope)),
+              readValidDeviceUIDLocked(id) == uid else { return nil }
+        return uid
+    }
+
     private func readOutputDevices(defaultOutputID: AudioDeviceID?) -> [AudioOutputDevice] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -1769,33 +2398,39 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize: UInt32 = 0
+        let stride = UInt32(MemoryLayout<AudioDeviceID>.stride)
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else {
+              dataSize > 0, dataSize % stride == 0 else {
             return []
         }
 
-        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        let capacity = dataSize
+        let count = Int(dataSize / stride)
         var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceIDs) == noErr else {
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceIDs) == noErr,
+              dataSize <= capacity, dataSize % stride == 0 else {
             return []
         }
 
         var result: [AudioOutputDevice] = []
-        for devID in deviceIDs {
-            guard channelCount(deviceID: devID, scope: kAudioDevicePropertyScopeOutput) > 0 else { continue }
-            guard let uid = readStringProperty(objectID: devID, selector: kAudioDevicePropertyDeviceUID),
-                  !uid.hasPrefix("com.quickswitch.tap.") else {
-                continue
-            }
+        for devID in deviceIDs.prefix(Int(dataSize / stride)) {
+            let scope = kAudioDevicePropertyScopeOutput
+            guard let uid = eligibleUID(devID, scope: scope, channels: channelCount(deviceID: devID, scope: scope)) else { continue }
             let name = readStringProperty(objectID: devID, selector: kAudioObjectPropertyName) ?? "未知输出设备"
             let transport = readUInt32Property(objectID: devID, selector: kAudioDevicePropertyTransportType) ?? 0
-            result.append(AudioOutputDevice(
+            let device = AudioOutputDevice(
                 id: devID,
                 uid: uid,
                 name: name,
                 transportType: transport,
                 isDefault: devID == defaultOutputID
-            ))
+            )
+            if let duplicate = result.firstIndex(where: { $0.uid == uid }) {
+                guard devID == defaultOutputID else { continue }
+                result[duplicate] = device
+            } else {
+                result.append(device)
+            }
         }
         return result
     }
@@ -1810,11 +2445,15 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &dataSize) == noErr, dataSize > 0 else {
             return 0
         }
+        let capacity = dataSize
         let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { rawPtr.deallocate() }
         guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &dataSize, rawPtr) == noErr else {
             return 0
         }
+        guard dataSize <= capacity, let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers),
+              Int(dataSize) >= offset,
+              Int(rawPtr.load(as: UInt32.self)) <= (Int(dataSize) - offset) / MemoryLayout<AudioBuffer>.stride else { return 0 }
         let listPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
         let buffers = UnsafeMutableAudioBufferListPointer(listPtr)
         return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
@@ -1834,16 +2473,20 @@ final class SystemAudioController: AudioControlling, @unchecked Sendable {
         return value as String
     }
 
-    private func readUInt32Property(objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
+    private func readUInt32Property(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+    ) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         guard AudioObjectHasProperty(objectID, &addr) else { return nil }
         var val: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val) == noErr else { return nil }
+        guard AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val) == noErr, size == 4 else { return nil }
         return val
     }
 

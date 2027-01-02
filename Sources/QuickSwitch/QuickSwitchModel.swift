@@ -147,9 +147,32 @@ final class QuickSwitchModel: ObservableObject {
     private static let lidAutoDisplaySleepDefaultsKey = "QuickSwitch.lidAutoDisplaySleep"
     static let defaultGlassOpacity: Double = 0.55
 
-    @Published var showingSettings = false
+    @Published var showingSettings = false {
+        didSet {
+            if showingSettings {
+                collapseAudioPickers()
+            }
+        }
+    }
     @Published var selectedSettingsTab: SettingsTab = .general
-    @Published var showingOutputDevices = false
+    @Published var showingOutputDevices = false {
+        didSet {
+            if showingOutputDevices && showingInputDevices {
+                showingInputDevices = false
+            }
+        }
+    }
+    @Published var showingInputDevices = false {
+        didSet {
+            if showingInputDevices {
+                if showingOutputDevices {
+                    showingOutputDevices = false
+                }
+            } else if pendingMutedInputSwitchTarget != nil {
+                pendingMutedInputSwitchTarget = nil
+            }
+        }
+    }
     @Published private(set) var hiddenItems: Set<PanelItem> = []
     @Published var glassTintOpacity: Double = defaultGlassOpacity {
         didSet {
@@ -225,9 +248,17 @@ final class QuickSwitchModel: ObservableObject {
     @Published private(set) var canControlOutputVolume: Bool = true
 
     @Published private(set) var alertVolume: Double = 1.0
+    @Published private(set) var inputDevices: [AudioInputDevice] = []
+    @Published private(set) var defaultInputDeviceID: AudioDeviceID?
+    @Published private(set) var defaultInputDeviceUID: String?
+    @Published private(set) var inputDeviceEnumerationFailed: Bool = false
+    @Published private(set) var defaultInputMissingFromList: Bool = false
     @Published private(set) var hasInputDevice: Bool = false
     @Published private(set) var inputDeviceName: String?
     @Published private(set) var inputMutePending = false
+    @Published private(set) var inputSwitchPending = false
+    @Published private(set) var pendingInputSwitchTargetUID: String?
+    @Published private(set) var pendingMutedInputSwitchTarget: AudioInputDevice?
     @Published private(set) var inputMuted: Bool = false
     @Published private(set) var canMuteInput: Bool = false
     @Published private(set) var inputMuteUsesSoftwareGain: Bool = false
@@ -355,6 +386,9 @@ final class QuickSwitchModel: ObservableObject {
     private var needsFollowUpRefresh = false
     private var inputGeneration = 0
     private var inputDeviceKey: String?
+    private var hasObservedInitialAudioSnapshot = false
+    private static let inputEnumerationFailureMessage = "无法读取麦克风列表，请在系统声音设置中检查。"
+    private static let externalInputSwitchWarningMessage = "系统已切换输入，请确认静音状态"
     private var lastOutputByDevice: [String: Double] = [:]
     private var outputKey: String {
         currentOutputDevice?.uid ?? "id:\(defaultOutputDeviceID ?? 0)"
@@ -375,6 +409,8 @@ final class QuickSwitchModel: ObservableObject {
     private var pendingOutputIntent: PendingOutputIntent?
     private var outputVolumeInFlight = false
     private var outputVolumeHoldUntil: TimeInterval = 0
+    private var pendingOutputDeviceSwitch: AudioOutputDevice?
+    private var outputSwitchInFlight = false
 
     private var pendingAlertVolume: Float?
     private var alertVolumeInFlight = false
@@ -528,7 +564,7 @@ final class QuickSwitchModel: ObservableObject {
     func onPanelOpen() {
         isPanelOpen = true
         showingSettings = false
-        showingOutputDevices = false
+        collapseAudioPickers()
 
         if featureError != nil {
             if featureErrorPresented && inFlightFeatures.isEmpty {
@@ -555,7 +591,7 @@ final class QuickSwitchModel: ObservableObject {
             }
         }
         if audioError != nil {
-            if audioErrorPresented && inFlightAppAudioIDs.isEmpty && !inputMutePending && !outputVolumeInFlight && !alertVolumeInFlight {
+            if audioErrorPresented && inFlightAppAudioIDs.isEmpty && !inputMutePending && !inputSwitchPending && !outputVolumeInFlight && !outputSwitchInFlight && !alertVolumeInFlight {
                 audioError = nil
                 audioErrorPresented = false
             } else {
@@ -590,7 +626,7 @@ final class QuickSwitchModel: ObservableObject {
 
     func onPanelClose() {
         isPanelOpen = false
-        showingOutputDevices = false
+        collapseAudioPickers()
         cancelAppearanceScheduleDraft()
         if !isSavingAppearanceSchedule && isMainAppearanceScheduleExpanded {
             isMainAppearanceScheduleExpanded = false
@@ -634,8 +670,14 @@ final class QuickSwitchModel: ObservableObject {
         featureSettleTasks.removeAll()
         pendingAppAudioWrites.removeAll()
         pendingOutputIntent = nil
+        pendingOutputDeviceSwitch = nil
+        outputSwitchInFlight = false
         pendingAlertVolume = nil
         needsFollowUpRefresh = false
+        collapseAudioPickers()
+        inputMutePending = false
+        inputSwitchPending = false
+        pendingInputSwitchTargetUID = nil
         flushPendingPreferences()
         audioChangeDebounceTask?.cancel()
         audioChangeDebounceTask = nil
@@ -745,7 +787,7 @@ final class QuickSwitchModel: ObservableObject {
         loginItemErrorPresented = isPanelOpen
     }
 
-    private func recordAudioError(_ error: AudioControlError?) {
+    private func recordAudioPanelError(_ error: PanelError?) {
         guard let error else {
             if audioError != nil {
                 audioError = nil
@@ -753,16 +795,23 @@ final class QuickSwitchModel: ObservableObject {
             audioErrorPresented = false
             return
         }
-        let next = PanelError(
+        if audioError != error {
+            audioError = error
+        }
+        audioErrorPresented = isPanelOpen
+    }
+
+    private func recordAudioError(_ error: AudioControlError?) {
+        guard let error else {
+            recordAudioPanelError(nil)
+            return
+        }
+        recordAudioPanelError(PanelError(
             error.message,
             isWarning: false,
             needsAutomationPermission: false,
             needsAudioCapturePermission: error.needsAudioCapturePermission
-        )
-        if audioError != next {
-            audioError = next
-        }
-        audioErrorPresented = isPanelOpen
+        ))
     }
 
     // MARK: - Panel Visibility Settings
@@ -802,6 +851,9 @@ final class QuickSwitchModel: ObservableObject {
         } else {
             guard visibleItemCount > 1 else { return }
             hiddenItems.insert(item)
+            if item == .soundControl {
+                collapseAudioPickers()
+            }
         }
         userDefaults.set(hiddenItems.map(\.rawValue), forKey: Self.hiddenItemsDefaultsKey)
     }
@@ -827,6 +879,76 @@ final class QuickSwitchModel: ObservableObject {
 
     var currentOutputDevice: AudioOutputDevice? {
         outputDevices.first(where: { $0.id == defaultOutputDeviceID }) ?? outputDevices.first(where: { $0.isDefault })
+    }
+
+    var currentInputDevice: AudioInputDevice? {
+        guard !inputDeviceEnumerationFailed, !defaultInputMissingFromList else { return nil }
+        if let uid = defaultInputDeviceUID {
+            return inputDevices.first(where: { $0.uid == uid })
+        }
+        if let id = defaultInputDeviceID {
+            return inputDevices.first(where: { $0.id == id })
+        }
+        return nil
+    }
+
+    var isInputOperationPending: Bool {
+        inputMutePending || inputSwitchPending
+    }
+
+    var canSwitchInputDevice: Bool {
+        guard !inputDeviceEnumerationFailed else { return false }
+        if inputDevices.count > 1 { return true }
+        if inputDevices.count == 1 && currentInputDevice == nil { return true }
+        return false
+    }
+
+    var displayedInputDeviceName: String {
+        if inputDeviceEnumerationFailed {
+            return "无法读取麦克风"
+        }
+        if !hasInputDevice && inputDevices.isEmpty {
+            return "无可用麦克风"
+        }
+        if defaultInputMissingFromList {
+            if let name = inputDeviceName, !name.isEmpty {
+                return name
+            }
+            return "当前输入未确认"
+        }
+        if let current = currentInputDevice {
+            return current.name
+        }
+        if let name = inputDeviceName, !name.isEmpty {
+            return name
+        }
+        return "默认麦克风"
+    }
+
+    func collapseAudioPickers() {
+        if showingOutputDevices {
+            showingOutputDevices = false
+        }
+        if showingInputDevices {
+            showingInputDevices = false
+        }
+        if pendingMutedInputSwitchTarget != nil {
+            pendingMutedInputSwitchTarget = nil
+        }
+    }
+
+    var canSwitchOutputDevice: Bool {
+        outputDevices.contains { !$0.isDefault }
+    }
+
+    func toggleOutputDevicesPicker() {
+        guard !isShutDown, canSwitchOutputDevice else { return }
+        showingOutputDevices.toggle()
+    }
+
+    func toggleInputDevicesPicker() {
+        guard !isShutDown, !isInputOperationPending, canSwitchInputDevice else { return }
+        showingInputDevices.toggle()
     }
 
     var hasAdjustedApps: Bool {
@@ -1004,35 +1126,56 @@ final class QuickSwitchModel: ObservableObject {
                     self.outputVolumeHoldUntil = 0
                     self.recordAudioError(error)
                     self.outputVolumeInFlight = false
+                    self.needsFollowUpRefresh = false
                     self.refreshAsync()
                     return
                 }
             }
             self.outputVolumeInFlight = false
+            if !self.isShutDown && self.needsFollowUpRefresh {
+                self.needsFollowUpRefresh = false
+                self.refreshAsync()
+            }
         }
     }
 
     func selectOutputDevice(_ device: AudioOutputDevice) {
         guard !isShutDown else { return }
-        guard device.id != defaultOutputDeviceID else {
+        guard let target = outputDevices.first(where: { $0.uid == device.uid && $0.id == device.id }),
+              (!target.isDefault || outputSwitchInFlight) else {
             showingOutputDevices = false
             return
         }
         outputAudioGeneration &+= 1
         outputVolumeHoldUntil = 0
-        defaultOutputDeviceID = device.id
         showingOutputDevices = false
         recordAudioError(nil)
+        pendingOutputDeviceSwitch = target
+        guard !outputSwitchInFlight else { return }
+        outputSwitchInFlight = true
         let service = audioControl
         Task { [weak self] in
-            let err = await Task.detached(priority: .userInitiated) {
-                service.setDefaultOutputDevice(device.id)
-            }.value
-            guard let self, !self.isShutDown else { return }
-            if let err {
-                self.recordAudioError(err)
+            guard let self else { return }
+            while !self.isShutDown, let nextTarget = self.pendingOutputDeviceSwitch {
+                self.pendingOutputDeviceSwitch = nil
+                let err = await Task.detached(priority: .userInitiated) {
+                    service.setDefaultOutputDevice(nextTarget.id, expectedUID: nextTarget.uid)
+                }.value
+                guard !self.isShutDown else {
+                    self.pendingOutputDeviceSwitch = nil
+                    self.outputSwitchInFlight = false
+                    return
+                }
+                self.outputAudioGeneration &+= 1
+                if let err, self.pendingOutputDeviceSwitch == nil {
+                    self.recordAudioError(err)
+                }
             }
-            self.refreshAsync()
+            self.outputSwitchInFlight = false
+            if !self.isShutDown {
+                self.needsFollowUpRefresh = false
+                self.refreshAsync()
+            }
         }
     }
 
@@ -1097,11 +1240,16 @@ final class QuickSwitchModel: ObservableObject {
                     self.alertVolumeHoldUntil = 0
                     self.recordAudioError(err)
                     self.alertVolumeInFlight = false
+                    self.needsFollowUpRefresh = false
                     self.refreshAsync()
                     return
                 }
             }
             self.alertVolumeInFlight = false
+            if !self.isShutDown && self.needsFollowUpRefresh {
+                self.needsFollowUpRefresh = false
+                self.refreshAsync()
+            }
         }
     }
 
@@ -1120,11 +1268,14 @@ final class QuickSwitchModel: ObservableObject {
     }
 
     func toggleInputMute() {
-        guard canMuteInput, !inputMutePending, !isShutDown else { return }
+        guard canMuteInput, !inputMutePending, !inputSwitchPending, !isShutDown else { return }
         let target = !inputMuted
         let expectedDevice = inputDeviceKey
+        pendingMutedInputSwitchTarget = nil
         inputMutePending = true
         inputGeneration += 1
+        let capturedOutputAudioGen = outputAudioGeneration
+        let capturedAlertAudioGen = alertAudioGeneration
         recordAudioError(nil)
         let service = audioControl
         Task { [weak self] in
@@ -1133,15 +1284,32 @@ final class QuickSwitchModel: ObservableObject {
                 let error = service.setInputMuted(target, expectedDevice: expectedDevice)
                 return (error, service.readSnapshot())
             }.value
-            guard !self.isShutDown else { return }
+            guard !self.isShutDown else {
+                self.inputMutePending = false
+                return
+            }
             self.inputGeneration += 1
-            self.applyAudioSnapshot(snapshot)
+            let includeOutputAudio = (capturedOutputAudioGen == self.outputAudioGeneration) && !self.outputSwitchInFlight
+            let includeAlertAudio = (capturedAlertAudioGen == self.alertAudioGeneration)
+            if !includeOutputAudio || !includeAlertAudio {
+                self.needsFollowUpRefresh = true
+            }
+            self.applyAudioSnapshot(
+                snapshot,
+                includeOutputAudio: includeOutputAudio,
+                includeAlertAudio: includeAlertAudio,
+                treatInputChangeAsExternal: false
+            )
             self.inputMutePending = false
 
             let inputErr: AudioControlError?
             if let error {
                 inputErr = error
-            } else if !snapshot.canMuteInput || snapshot.inputMuted != target || snapshot.inputDeviceKey != expectedDevice {
+            } else if snapshot.inputDeviceEnumerationFailed
+                || snapshot.defaultInputMissingFromList
+                || !snapshot.canMuteInput
+                || snapshot.inputMuted != target
+                || snapshot.inputDeviceKey != expectedDevice {
                 inputErr = AudioControlError("默认输入设备已变化或增益未生效，请检查麦克风。")
             } else {
                 inputErr = nil
@@ -1156,6 +1324,98 @@ final class QuickSwitchModel: ObservableObject {
                     self.recordAudioError(inputErr)
                 }
             }
+            if self.needsFollowUpRefresh {
+                self.needsFollowUpRefresh = false
+                self.refreshAsync()
+            }
+        }
+    }
+
+    func selectInputDevice(_ device: AudioInputDevice) {
+        guard !isShutDown, !inputSwitchPending, !inputMutePending else { return }
+        if !defaultInputMissingFromList,
+           let currentUID = defaultInputDeviceUID,
+           device.uid == currentUID,
+           device.id == defaultInputDeviceID {
+            pendingMutedInputSwitchTarget = nil
+            showingInputDevices = false
+            return
+        }
+        if hasInputDevice && inputMuted {
+            pendingMutedInputSwitchTarget = device
+            return
+        }
+        pendingMutedInputSwitchTarget = nil
+        performInputDeviceSwitch(to: device)
+    }
+
+    func confirmPendingInputDeviceSwitch() {
+        guard !isShutDown, !inputSwitchPending, !inputMutePending,
+              let target = pendingMutedInputSwitchTarget else { return }
+        pendingMutedInputSwitchTarget = nil
+        performInputDeviceSwitch(to: target)
+    }
+
+    func cancelPendingInputDeviceSwitch() {
+        pendingMutedInputSwitchTarget = nil
+    }
+
+    private func performInputDeviceSwitch(to device: AudioInputDevice) {
+        guard !isShutDown, !inputSwitchPending, !inputMutePending else { return }
+        inputSwitchPending = true
+        pendingInputSwitchTargetUID = device.uid
+        pendingMutedInputSwitchTarget = nil
+        inputGeneration += 1
+        let capturedOutputAudioGen = outputAudioGeneration
+        let capturedAlertAudioGen = alertAudioGeneration
+        recordAudioError(nil)
+        let service = audioControl
+        Task { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            let (error, snapshot) = await Task.detached(priority: .userInitiated) {
+                let err = service.setDefaultInputDevice(device.id, expectedUID: device.uid)
+                return (err, service.readSnapshot())
+            }.value
+            guard !self.isShutDown else {
+                self.inputSwitchPending = false
+                self.pendingInputSwitchTargetUID = nil
+                return
+            }
+            self.inputGeneration += 1
+            self.inputSwitchPending = false
+            self.pendingInputSwitchTargetUID = nil
+            let includeOutputAudio = (capturedOutputAudioGen == self.outputAudioGeneration) && !self.outputSwitchInFlight
+            let includeAlertAudio = (capturedAlertAudioGen == self.alertAudioGeneration)
+            if !includeOutputAudio || !includeAlertAudio {
+                self.needsFollowUpRefresh = true
+            }
+            self.applyAudioSnapshot(
+                snapshot,
+                includeOutputAudio: includeOutputAudio,
+                includeAlertAudio: includeAlertAudio,
+                treatInputChangeAsExternal: false
+            )
+
+            let switchedToTarget = (error == nil)
+                && !snapshot.inputDeviceEnumerationFailed
+                && !snapshot.defaultInputMissingFromList
+                && snapshot.defaultInputDeviceUID == device.uid
+                && snapshot.inputDevices.contains(where: { $0.uid == device.uid })
+
+            if switchedToTarget {
+                self.showingInputDevices = false
+            } else {
+                let switchErr = error ?? AudioControlError("未能确认系统默认麦克风已切换到「\(device.name)」，当前已显示实际设备。")
+                if let reconcileErr = snapshot.lastTapReconcileError {
+                    self.recordAudioError(AudioControlError(
+                        switchErr.message + "\n" + reconcileErr.message,
+                        needsAudioCapturePermission: switchErr.needsAudioCapturePermission || reconcileErr.needsAudioCapturePermission
+                    ))
+                } else {
+                    self.recordAudioError(switchErr)
+                }
+            }
+
             if self.needsFollowUpRefresh {
                 self.needsFollowUpRefresh = false
                 self.refreshAsync()
@@ -1358,18 +1618,21 @@ final class QuickSwitchModel: ObservableObject {
     private func applyAudioSnapshot(
         _ audio: SystemAudioSnapshot,
         includeOutputAudio: Bool = true,
-        includeAlertAudio: Bool = true
+        includeAlertAudio: Bool = true,
+        includeInputAudio: Bool = true,
+        treatInputChangeAsExternal: Bool = true
     ) {
         let now = CACurrentMediaTime()
 
-        if outputDevices != audio.outputDevices {
+        if includeOutputAudio && outputDevices != audio.outputDevices {
             outputDevices = audio.outputDevices
+            if !canSwitchOutputDevice { showingOutputDevices = false }
         }
         if includeOutputAudio && defaultOutputDeviceID != audio.defaultOutputDeviceID {
             outputVolumeHoldUntil = 0
             defaultOutputDeviceID = audio.defaultOutputDeviceID
         }
-        if canControlOutputVolume != audio.canControlOutputVolume {
+        if includeOutputAudio && canControlOutputVolume != audio.canControlOutputVolume {
             canControlOutputVolume = audio.canControlOutputVolume
         }
         let cutoff = AudioThresholds.outputMuteCutoffDouble
@@ -1396,27 +1659,102 @@ final class QuickSwitchModel: ObservableObject {
                 lastAlertNonZeroVolume = newAlert
             }
         }
-        inputDeviceKey = audio.inputDeviceKey
-        if hasInputDevice != audio.hasInputDevice {
-            hasInputDevice = audio.hasInputDevice
-        }
-        if inputDeviceName != audio.inputDeviceName {
-            inputDeviceName = audio.inputDeviceName
-        }
-        if canMuteInput != audio.canMuteInput {
-            canMuteInput = audio.canMuteInput
-        }
-        if inputMuteUsesSoftwareGain != audio.inputMuteUsesSoftwareGain {
-            inputMuteUsesSoftwareGain = audio.inputMuteUsesSoftwareGain
-        }
-        if inputMuted != audio.inputMuted {
-            inputMuted = audio.inputMuted
+
+        var externalInputWarning: PanelError?
+        if includeInputAudio {
+            let previousHadInput = hasInputDevice
+            let previousInputKey = inputDeviceKey
+            let previousInputID = defaultInputDeviceID
+            let previousInputMuted = inputMuted
+            let wasBootstrapped = hasObservedInitialAudioSnapshot
+            hasObservedInitialAudioSnapshot = true
+
+            let inputChanged: Bool = {
+                if let prevKey = previousInputKey, let nextKey = audio.inputDeviceKey {
+                    return prevKey != nextKey
+                }
+                if previousInputKey != audio.inputDeviceKey {
+                    return true
+                }
+                return previousInputID != audio.defaultInputDeviceID
+            }()
+
+            if treatInputChangeAsExternal && wasBootstrapped && previousHadInput && previousInputMuted && inputChanged {
+                let nextMayTransmitAudio = audio.inputDeviceEnumerationFailed
+                    || audio.defaultInputMissingFromList
+                    || (audio.hasInputDevice && (!audio.inputMuted || !audio.canMuteInput))
+                if nextMayTransmitAudio {
+                    externalInputWarning = PanelError(Self.externalInputSwitchWarningMessage, isWarning: true)
+                }
+            }
+
+            if inputDevices != audio.inputDevices {
+                inputDevices = audio.inputDevices
+            }
+            if defaultInputDeviceID != audio.defaultInputDeviceID {
+                defaultInputDeviceID = audio.defaultInputDeviceID
+            }
+            if defaultInputDeviceUID != audio.defaultInputDeviceUID {
+                defaultInputDeviceUID = audio.defaultInputDeviceUID
+            }
+            if inputDeviceEnumerationFailed != audio.inputDeviceEnumerationFailed {
+                inputDeviceEnumerationFailed = audio.inputDeviceEnumerationFailed
+            }
+            if defaultInputMissingFromList != audio.defaultInputMissingFromList {
+                defaultInputMissingFromList = audio.defaultInputMissingFromList
+            }
+            inputDeviceKey = audio.inputDeviceKey
+            if hasInputDevice != audio.hasInputDevice {
+                hasInputDevice = audio.hasInputDevice
+            }
+            if inputDeviceName != audio.inputDeviceName {
+                inputDeviceName = audio.inputDeviceName
+            }
+            if canMuteInput != audio.canMuteInput {
+                canMuteInput = audio.canMuteInput
+            }
+            if inputMuteUsesSoftwareGain != audio.inputMuteUsesSoftwareGain {
+                inputMuteUsesSoftwareGain = audio.inputMuteUsesSoftwareGain
+            }
+            if inputMuted != audio.inputMuted {
+                inputMuted = audio.inputMuted
+            }
+
+            if let pendingTarget = pendingMutedInputSwitchTarget {
+                let targetStillPresent = inputDevices.contains(where: { $0.uid == pendingTarget.uid })
+                let targetIsNowCurrent = !defaultInputMissingFromList && defaultInputDeviceUID == pendingTarget.uid
+                if !targetStillPresent || targetIsNowCurrent || !inputMuted {
+                    pendingMutedInputSwitchTarget = nil
+                }
+            }
+            if showingInputDevices && !canSwitchInputDevice && !inputSwitchPending {
+                showingInputDevices = false
+            }
         }
         if supportsPerAppVolume != audio.supportsPerAppVolume {
             supportsPerAppVolume = audio.supportsPerAppVolume
         }
         if let reconcileErr = audio.lastTapReconcileError {
-            recordAudioError(reconcileErr)
+            if let warning = externalInputWarning {
+                recordAudioPanelError(PanelError(
+                    reconcileErr.message + "\n" + warning.message,
+                    isWarning: false,
+                    needsAutomationPermission: false,
+                    needsAudioCapturePermission: reconcileErr.needsAudioCapturePermission
+                ))
+            } else {
+                recordAudioError(reconcileErr)
+            }
+        } else if let warning = externalInputWarning {
+            recordAudioPanelError(warning)
+        } else if includeInputAudio {
+            if audio.inputDeviceEnumerationFailed {
+                if audioError == nil || audioError?.isWarning == true {
+                    recordAudioPanelError(PanelError(Self.inputEnumerationFailureMessage, isWarning: true))
+                }
+            } else if audioError?.message == Self.inputEnumerationFailureMessage {
+                recordAudioPanelError(nil)
+            }
         }
 
         // Reconcile UI app settings with backend ground truth (for any app not currently in flight),
@@ -1692,7 +2030,8 @@ final class QuickSwitchModel: ObservableObject {
         includeAppearance: Bool = true,
         capturedFeatureGenerations: [QuickSwitchFeature: UInt64]? = nil,
         includeOutputAudio: Bool = true,
-        includeAlertAudio: Bool = true
+        includeAlertAudio: Bool = true,
+        includeInputAudio: Bool = true
     ) {
         if includeSleep && !changingSleep && !isShutDown {
             if hasSleepRule != snapshot.hasSleepRule {
@@ -1730,7 +2069,8 @@ final class QuickSwitchModel: ObservableObject {
         applyAudioSnapshot(
             snapshot.audio,
             includeOutputAudio: includeOutputAudio,
-            includeAlertAudio: includeAlertAudio
+            includeAlertAudio: includeAlertAudio,
+            includeInputAudio: includeInputAudio
         )
         if launchAtLogin != snapshot.loginEnabled {
             launchAtLogin = snapshot.loginEnabled
@@ -1757,7 +2097,7 @@ final class QuickSwitchModel: ObservableObject {
 
     func refreshAsync() {
         guard !isShutDown else { return }
-        if inputMutePending {
+        if inputMutePending || inputSwitchPending {
             needsFollowUpRefresh = true
             return
         }
@@ -1792,21 +2132,23 @@ final class QuickSwitchModel: ObservableObject {
             guard let self else { return }
             self.refreshTaskInFlight = nil
             guard !Task.isCancelled, !self.isShutDown else { return }
-            if generation == self.inputGeneration {
-                self.applySnapshot(
-                    snapshot,
-                    includeSleep: revision == self.sleepRevision,
-                    includeAppearance: appRev == self.appearanceRevision,
-                    capturedFeatureGenerations: capturedFeatureGenerations,
-                    includeOutputAudio: capturedOutputAudioGen == self.outputAudioGeneration,
-                    includeAlertAudio: capturedAlertAudioGen == self.alertAudioGeneration
-                )
-            } else if let error = snapshot.audio.lastTapReconcileError {
-                self.recordAudioError(error)
-            }
-            if self.inputMutePending {
+            let inputGenMatches = (generation == self.inputGeneration) && !self.inputMutePending && !self.inputSwitchPending
+            let outputGenMatches = (capturedOutputAudioGen == self.outputAudioGeneration) && !self.outputSwitchInFlight
+            let alertGenMatches = (capturedAlertAudioGen == self.alertAudioGeneration)
+            self.applySnapshot(
+                snapshot,
+                includeSleep: revision == self.sleepRevision,
+                includeAppearance: appRev == self.appearanceRevision,
+                capturedFeatureGenerations: capturedFeatureGenerations,
+                includeOutputAudio: outputGenMatches,
+                includeAlertAudio: alertGenMatches,
+                includeInputAudio: inputGenMatches
+            )
+            let outputSkippedDuringWrite = !outputGenMatches && (self.outputVolumeInFlight || self.outputSwitchInFlight)
+            let alertSkippedDuringWrite = !alertGenMatches && self.alertVolumeInFlight
+            if self.inputMutePending || self.inputSwitchPending || outputSkippedDuringWrite || alertSkippedDuringWrite {
                 self.needsFollowUpRefresh = true
-            } else if self.needsFollowUpRefresh || generation != self.inputGeneration {
+            } else if self.needsFollowUpRefresh || generation != self.inputGeneration || !outputGenMatches || !alertGenMatches {
                 self.needsFollowUpRefresh = false
                 self.refreshAsync()
             }

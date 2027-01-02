@@ -224,7 +224,7 @@ final class DockControl: DockControlling, @unchecked Sendable {
     private typealias CoreDockGetAutoHideFn = @convention(c) () -> Bool
     private typealias CoreDockSetAutoHideFn = @convention(c) (Bool) -> Void
 
-    private let queue = DispatchQueue(label: "com.quickswitch.dock", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.yubox.dock", qos: .userInitiated)
     private var scripts: [Bool: NSAppleScript] = [:]
 
     private let getDirect: (@Sendable () -> Bool)?
@@ -356,7 +356,7 @@ final class DockControl: DockControlling, @unchecked Sendable {
                 return FeatureApplyError("Dock 自动隐藏设置未能生效，请检查系统设置后重试。")
             case .permissionDenied:
                 return FeatureApplyError(
-                    "未获得控制“系统事件”的自动化权限，请在系统设置中允许 QuickSwitch。",
+                    "未获得控制“系统事件”的自动化权限，请在系统设置中允许 YuBox。",
                     needsAutomationPermission: true
                 )
             case .failure(let detail):
