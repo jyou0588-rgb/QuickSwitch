@@ -1,10 +1,10 @@
 # QuickSwitch
 
-A free, open-source Mac menu bar utility for desktop icons & widgets, Dock auto-hide, sleep control, and system / per-app sound controls. The interface is in Simplified Chinese.
+A free, open-source Mac menu bar utility for system appearance, desktop icons & widgets, Dock auto-hide, sleep control, and system / per-app sound controls. The interface is in Simplified Chinese.
 
 [简体中文](README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
-<img src="docs/panel.png" width="340" alt="QuickSwitch v1.0.0 modular Liquid Glass panel preview">
+<img src="docs/panel.png" width="340" alt="QuickSwitch v1.1.0 modular Liquid Glass panel preview">
 
 ## Why QuickSwitch?
 
@@ -12,7 +12,11 @@ I started QuickSwitch because I wanted a completely free alternative to One Swit
 
 **What should the next switch do?** Choose **Issues → New issue → 功能建议 (Feature request)** and tell me what you wish you could do in one click. A single sentence in English or Chinese is enough.
 
-## What's in v1.0.0
+## What’s in v1.1.0
+
+- **System appearance** — Use 深色模式 to switch between light and dark. Expand 定时切换 to set two daily start times. A manual override lasts until the next transition. Hiding the row leaves the schedule enabled. QuickSwitch needs to be running to switch on time and checks the current period on launch.
+- **Automatic appearance and permissions** — Follow the prompt if macOS manages appearance automatically. The System Events fallback may request Automation access. Resume the schedule after resolving a conflict.
+- **Optional display sleep on lid close** — Off by default. Enable this separately under 合盖不休眠 to request display sleep with the built-in screen alone. Connected displays suppress the request.
 
 - **Modular Liquid Glass UI & Settings**: Native clear Liquid Glass on macOS 26+ (graceful translucent fallback on macOS 14–15), real-time `0%–100%` glass tint opacity control with 3 presets, smooth droplet switches, automatic scrolling on smaller displays, and per-module visibility toggles.
 - **Sound Controls & Per-App Volume**:
@@ -24,11 +28,11 @@ I started QuickSwitch because I wanted a completely free alternative to One Swit
   - **保持亮屏唤醒** keeps the display awake during idle time without admin approval (30m / 1h / 2h / indefinite). Turning it off, quitting, or reaching the timer releases the assertion.
   - **合盖不休眠** disables system sleep (lid + idle) and shows a coffee cup in the menu bar. It stays active after quitting and is independent from the display timer.
 
-## Install or build v1.0.0
+## Install or build v1.1.0
 
 Deployment target: macOS 14 or later (per-app volume requires macOS 14.2+; native Liquid Glass requires macOS 26+). Apple Silicon has been built and tested on-device. The Intel slice is cross-compiled and merged into the Universal binary, but has not been run on physical Intel hardware.
 
-Download `QuickSwitch-v1.0.0-macOS-Universal.zip` from Releases, extract it, and move `QuickSwitch.app` to Applications. Quit any earlier copy before updating. Because the app is locally ad hoc signed and not notarized by Apple, macOS may ask you to allow it in System Settings → Privacy & Security.
+Extract `QuickSwitch-v1.1.0-macOS-Universal.zip`, and move `QuickSwitch.app` to Applications. Quit any earlier copy before updating. Because the app is locally ad hoc signed and not notarized by Apple, macOS may ask you to allow it in System Settings → Privacy & Security.
 
 For local builds, install Xcode or Command Line Tools. The script targets the host architecture and deletes any existing `work/` folder and `QuickSwitch.app` in the project root. Use a clean source directory:
 
@@ -41,7 +45,7 @@ Click the two switches in the menu bar. For launch at login, move the app to App
 
 ## Permissions & Recovery
 
-Desktop switches update WindowManager preferences without moving files or deleting widgets (separate keys for Stage Manager). Dock control tries CoreDock first and falls back to System Events only if unavailable (which may request Automation access). Per-app volume uses CoreAudio Process Taps and may request System Audio Recording permission.
+Desktop switches update WindowManager preferences without moving files or deleting widgets (separate keys for Stage Manager). Dock control tries CoreDock first and falls back to System Events if direct control is unavailable or unsuccessful (which may request Automation access). Per-app volume uses CoreAudio Process Taps and may request System Audio Recording permission.
 
 **Optional sleep control** disables both lid and idle sleep on battery and AC power. Quitting the app leaves this setting in place—turn it off before putting a laptop in a bag. The first toggle requests administrator approval to install a sudoers rule allowing any process under your user account to run `/usr/bin/pmset disablesleep 0` and `/usr/bin/pmset disablesleep 1` without a password. QuickSwitch does not store your password.
 
